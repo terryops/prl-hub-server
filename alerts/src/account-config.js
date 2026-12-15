@@ -31,6 +31,27 @@ function list(xs, max, keys, valid) {
   if (out.filter((x) => !x.deleted).length > max) throw new Error("config_limit");
   return out;
 }
+// 挖矿 → 我的设备 groups: sites whose owned rigs pay their own power price and/or a hosting fee.
+// Membership lives here (device ids), not on the device rows. `power` / `fee` are short strings, not
+// a closed list, so a mode added by a later client doesn't make this worker refuse the whole config;
+// clients read one they don't know as the default.
+const ident = (v) => typeof v === "string" && /^[A-Za-z0-9-]{1,64}$/.test(v);
+const amount = (v) => Number.isFinite(v) && v >= 0 && v <= 1e9;
+function deviceGroups(v) {
+  if (!Array.isArray(v)) throw new Error("invalid_config");
+  if (v.length > 100) throw new Error("config_limit");
+  const ids = new Set();
+  return v.map((entry) => {
+    const g = pick(entry, ["id", "name", "power", "kwhPrice", "fee", "feeAmount", "currency", "fx", "budgetW", "members"]);
+    if (!ident(g.id) || ids.has(g.id) || !text(g.name, 100) || !text(g.power, 32) || !text(g.fee, 32) ||
+        !amount(g.kwhPrice) || !amount(g.feeAmount) || (g.currency != null && !text(g.currency, 16)) ||
+        (g.fx != null && (!Number.isFinite(g.fx) || g.fx <= 0)) ||
+        (g.budgetW != null && (!Number.isFinite(g.budgetW) || g.budgetW <= 0 || g.budgetW > 1e7)) ||
+        !Array.isArray(g.members) || g.members.length > 2000 || !g.members.every(ident)) throw new Error("invalid_config");
+    ids.add(g.id);
+    return g;
+  });
+}
 export function validateConfig(value) {
   const o = pick(value, fields);
   if (enc.encode(JSON.stringify(o)).byteLength > 65536) throw new Error("config_limit");
@@ -46,10 +67,12 @@ export function validateConfig(value) {
   o.rules = list(o.rules, 20, ["kind", "value", "window", "enabled", "seen_fired", "repeat"], (x) => !!sanitizeRule(x) &&
     typeof x.enabled === "boolean" && Number.isSafeInteger(x.seen_fired) && x.seen_fired >= 0 && x.seen_fired <= now() + 300);
   o.contacts = list(o.contacts || [], 2000, ["name", "address", "note"], (x) => text(x.name, 100) && address(x.address) && text(x.note, 500));
-  o.devices = list(o.devices || [], 2000, ["name", "gpu", "count", "rented", "hoursPerDay", "customPearl", "rentDaily", "rentCurrency", "rentFX", "sourceKey"], (x) =>
+  // `watts`: the user's own power draw for one unit of the device (a card, or a whole synced rig), W; null = the chip's.
+  o.devices = list(o.devices || [], 2000, ["name", "gpu", "count", "rented", "hoursPerDay", "customPearl", "rentDaily", "rentCurrency", "rentFX", "sourceKey", "watts"], (x) =>
     text(x.name) && text(x.gpu) && Number.isFinite(x.count) && x.count >= 1 && x.count <= 100000 &&
     typeof x.rented === "boolean" && Number.isFinite(x.hoursPerDay) && x.hoursPerDay >= 0 && x.hoursPerDay <= 24 &&
     ["customPearl", "rentDaily", "rentFX"].every((k) => x[k] == null || Number.isFinite(x[k]) && x[k] >= 0) &&
+    (x.watts == null || Number.isFinite(x.watts) && x.watts >= 0 && x.watts <= 1e7) &&
     (x.rentCurrency == null || text(x.rentCurrency, 16)) && (x.sourceKey == null || text(x.sourceKey, 200)));
   if (o.window != null) {
     o.window = pick(o.window, ["start", "end", "tz"]);
@@ -68,9 +91,10 @@ export function validateConfig(value) {
     }
   }
   if (o.fleetSettings != null) {
-    o.fleetSettings = pick(o.fleetSettings, ["powerBudgetW", "powerBudgetEnabled", "syncWPerTH", "selfDilution", "fxManual", "manualFX", "rentEnabled", "growthMode", "sortKey", "selectedGPU", "rents"]);
+    o.fleetSettings = pick(o.fleetSettings, ["powerBudgetW", "powerBudgetEnabled", "syncWPerTH", "selfDilution", "fxManual", "manualFX", "rentEnabled", "growthMode", "sortKey", "selectedGPU", "rents", "groups"]);
     for (const [k, v] of Object.entries(o.fleetSettings)) {
-      if (k === "rents") {
+      if (k === "groups") o.fleetSettings.groups = deviceGroups(v);
+      else if (k === "rents") {
         if (!object(v) || Object.keys(v).length > 2000) throw new Error("invalid_config");
         o.fleetSettings.rents = Object.fromEntries(Object.entries(v).map(([key, entry]) => {
           if (!text(key, 100) || ["__proto__", "constructor", "prototype"].includes(key)) throw new Error("invalid_config");
@@ -148,6 +172,23 @@ export async function putConfig(env, uid, body, session) {
   if (body.schema_version !== 1 || !Number.isSafeInteger(body.rev) || body.rev < 0) return json({ error: "invalid_config" }, 400);
   let data;
   try { data = validateConfig(body.data); } catch (e) { return json({ error: e.message }, e.message === "config_limit" ? 413 : 400); }
+  // Clients from before device groups (App ≤ 2.1.15, an old web tab) upload fleetSettings without `groups`: keep the
+  // account's. Clients that know groups always send the key, [] when none are left. The stored copy is used only at
+  // the rev this upload was merged against; any other rev fails the conditional update below anyway.
+  // Likewise a device row without `watts` (App ≤ 2.1.15, an old web tab or Android build) keeps the account's power override
+  // for that device; clients that know it send null to clear one.
+  const keepGroups = data.fleetSettings && !Object.hasOwn(data.fleetSettings, "groups");
+  const keepWatts = data.devices.some((d) => !d.deleted && !Object.hasOwn(d, "watts"));
+  if (keepGroups || keepWatts) {
+    const row = await env.DB.prepare("SELECT rev, data FROM account_configs WHERE user_id = ?").bind(uid).first();
+    const stored = row?.data && row.rev === body.rev ? await decrypt(env, uid, row.data) : undefined;
+    const kept = stored?.fleetSettings?.groups;
+    if (keepGroups && Array.isArray(kept)) data = { ...data, fleetSettings: { ...data.fleetSettings, groups: kept } };
+    const watts = new Map((Array.isArray(stored?.devices) ? stored.devices : [])
+      .filter((d) => !d?.deleted && d?.watts != null && typeof d.id === "string").map((d) => [d.id.toLowerCase(), d.watts]));
+    if (keepWatts && watts.size) data = { ...data, devices: data.devices.map((d) =>
+      d.deleted || Object.hasOwn(d, "watts") || !watts.has(d.id.toLowerCase()) ? d : { ...d, watts: watts.get(d.id.toLowerCase()) }) };
+  }
   const commit = random(24), encrypted = await encrypt(env, uid, data);
   const writes = await projection(env, uid, data, commit);
   const result = await env.DB.batch([

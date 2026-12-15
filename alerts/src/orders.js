@@ -7,8 +7,24 @@ export const ORDER_TTL = 1800; // seconds, quote validity and empty identity lif
 const MATCH_FOR = 7 * 86400; // seconds
 const PRICE_STALE = 300; // seconds
 const CHECK_EVERY = 15; // seconds, shared by cron and order polling
-// SafeTrade takes its 0.01 PRL withdrawal fee out of the amount sent.
-const WITHDRAWAL_FEE = 1_000_000; // sats
+// Exchanges take their withdrawal fee out of the amount sent (SafeTrade 0.01, Gate 0.021 PRL). Every
+// order asks FEE_ALLOWANCE above the price, and a payment MIN_FEE..FEE_ALLOWANCE short still settles it.
+const FEE_ALLOWANCE = 3_000_000; // sats
+const MIN_FEE = 1_000_000; // sats
+// Open orders' amounts differ only in their random tails, so a shortfall range can cover several of them.
+// Fees are round numbers: the order whose shortfall has the most trailing zeros wins (an exact amount
+// first), and a tie settles nothing (manual settlement).
+function payee(orders, sats) {
+  const rank = (o) => {
+    let d = o.sats - sats, z = 0;
+    if (d === 0) return Infinity;
+    if (d < MIN_FEE || d > FEE_ALLOWANCE) return -1;
+    for (; d % 10 === 0; d /= 10) z++;
+    return z;
+  };
+  const ranked = orders.map((o) => [rank(o), o]).filter(([r]) => r >= 0).sort((a, b) => b[0] - a[0]);
+  return ranked.length && ranked[0][0] !== ranked[1]?.[0] ? ranked[0][1] : null;
+}
 export const paymentSettings = (env) => ({
   enabled: ADDRESS_RE.test(env.PAY_ADDRESS || ""),
   usd: Number(env.PRO_USD || 5),
@@ -128,7 +144,7 @@ export async function createOrder(env, gid, ip, tail = randomTail, account = nul
   catch (e) { logError("checkout chain height failed", e, env); return json({ error: "upstream" }, 503); }
   for (let attempt = 0; attempt < 5; attempt++) {
     const id = hex(crypto.getRandomValues(new Uint8Array(16))),
-      sats = orderSats(usd, p.usd, tail());
+      sats = orderSats(usd, p.usd, tail()) + FEE_ALLOWANCE;
     try {
       // Checkout bypasses the free config cap. Create the identity and order
       // atomically so minute cleanup cannot remove it between these writes.
@@ -252,26 +268,24 @@ async function scanAddress(env, db, t, address, pending, threshold, budget, befo
       // Previously observed mempool payments and legacy orders use first_seen.
       const afterQuote = (o) => !(tx.confirmations > 0 && o.start_height != null &&
           (!Number.isSafeInteger(tx.blockHeight) || tx.blockHeight <= o.start_height));
-      // A payment WITHDRAWAL_FEE short keeps the order's random tail, so it still names one order;
-      // the exact amount wins when both are open.
       const order = payment.order_id
         ? await db
             .prepare("SELECT * FROM orders WHERE id = ?")
             .bind(payment.order_id)
             .first()
-        : (await db
+        : payee((await db
             .prepare(
-              `SELECT * FROM orders WHERE sats IN (?, ?) AND status <> 'paid' AND (status = 'seen' OR created_at >= ?) AND created_at <= ? AND (txid IS NULL OR txid = ?)${before == null ? "" : " AND created_at < ?"} ORDER BY sats`,
+              `SELECT * FROM orders WHERE sats BETWEEN ? AND ? AND status <> 'paid' AND (status = 'seen' OR created_at >= ?) AND created_at <= ? AND (txid IS NULL OR txid = ?)${before == null ? "" : " AND created_at < ?"}`,
             )
             .bind(
               sats,
-              sats + WITHDRAWAL_FEE,
+              sats + FEE_ALLOWANCE,
               t - MATCH_FOR,
               payment.first_seen,
               tx.txid,
               ...(before == null ? [] : [before]),
             )
-            .all()).results.find(afterQuote) || null;
+            .all()).results.filter(afterQuote), sats);
       if (order) {
         // A late payment may outlive its identity. Restore Pro in the same
         // settlement transaction, without the free configuration quota.

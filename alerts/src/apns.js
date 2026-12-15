@@ -72,38 +72,39 @@ export function resetTokenCache() {
 
 export const apnsConfigured = (env) => !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
 
-async function post(envName, device, payload, jwt, opts) {
+/// POST `payload` to an APNs URL → { status, reason }. A network failure or timeout (not an
+/// APNs verdict) is status 0, which counts as transient.
+async function postJSON(url, headers, payload) {
   try {
-    return await postOnce(envName, device, payload, jwt, opts);
+    const r = await fetch(url, {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers,
+      body: JSON.stringify(payload),
+    });
+    let reason = null;
+    if (r.status !== 200) {
+      try { reason = (await r.json()).reason; } catch { /* empty body */ }
+    }
+    return { status: r.status, reason };
   } catch (e) {
-    // Network failure or timeout (not an APNs verdict): treat as transient.
     return { status: 0, reason: String(e && e.message ? e.message : e) };
   }
 }
 
-async function postOnce(envName, device, payload, jwt, opts) {
-  const r = await fetch(`https://${HOSTS[envName]}/3/device/${device.token}`, {
-    method: "POST",
-    redirect: "manual",
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-    headers: {
-      authorization: `bearer ${jwt}`,
-      // Live Activity updates go to "<bundle>.push-type.liveactivity".
-      "apns-topic": opts.pushType === "liveactivity" ? `${device.topic}.push-type.liveactivity` : device.topic,
-      "apns-push-type": opts.pushType || "alert",
-      "apns-priority": String(opts.priority || 10),
-      // A price alert is worthless hours later — let APNs drop it after 1 h
-      // (callers can shorten it: a live price is stale within minutes).
-      "apns-expiration": String(Math.floor(Date.now() / 1000) + (opts.ttl || 3600)),
-      ...(opts.collapseId ? { "apns-collapse-id": opts.collapseId.slice(0, 64) } : {}),
-    },
-    body: JSON.stringify(payload),
-  });
-  let reason = null;
-  if (r.status !== 200) {
-    try { reason = (await r.json()).reason; } catch { /* empty body */ }
-  }
-  return { status: r.status, reason };
+function post(envName, device, payload, jwt, opts) {
+  return postJSON(`https://${HOSTS[envName]}/3/device/${device.token}`, {
+    authorization: `bearer ${jwt}`,
+    // Live Activity updates go to "<bundle>.push-type.liveactivity".
+    "apns-topic": opts.pushType === "liveactivity" ? `${device.topic}.push-type.liveactivity` : device.topic,
+    "apns-push-type": opts.pushType || "alert",
+    "apns-priority": String(opts.priority || 10),
+    // A price alert is worthless hours later — let APNs drop it after 1 h
+    // (callers can shorten it: a live price is stale within minutes).
+    "apns-expiration": String(Math.floor(Date.now() / 1000) + (opts.ttl || 3600)),
+    ...(opts.collapseId ? { "apns-collapse-id": opts.collapseId.slice(0, 64) } : {}),
+  }, payload);
 }
 
 /// Send one notification. Returns
@@ -135,6 +136,30 @@ export async function send(env, db, device, payload, opts = {}) {
   if (res.status === 410 || (res.status === 400 && res.reason === "DeviceTokenNotForTopic")) {
     return { ok: false, drop: true, reason: res.reason };
   }
+  return verdict(res);
+}
+
+/// One broadcast to every Live Activity listening on `channelId` (iOS 18+; channels are made
+/// off-Worker by tools/apns-channels-init.mjs): POST /4/broadcasts/apps/<bundle id> on the usual
+/// :443 host, the channel in apns-channel-id and no apns-topic. Same provider token and verdicts as
+/// send(); there is no device to drop, so a channel APNs refuses comes back as `fail`.
+///   opts: priority (10), ttl (s, 300) or an absolute `expiration` (unix s)
+export async function sendBroadcast(env, db, { envName, topic, channelId }, payload, opts = {}) {
+  const url = `https://${HOSTS[envName]}/4/broadcasts/apps/${topic}`;
+  const headers = (jwt) => ({
+    authorization: `bearer ${jwt}`,
+    "apns-channel-id": channelId,
+    "apns-push-type": "liveactivity",
+    "apns-priority": String(opts.priority || 10),
+    "apns-expiration": String(opts.expiration ?? Math.floor(Date.now() / 1000) + (opts.ttl || 300)),
+  });
+  let jwt = await providerToken(env, db);
+  let res = await postJSON(url, headers(jwt), payload);
+  if (res.status === 403 && (res.reason === "ExpiredProviderToken" || res.reason === "InvalidProviderToken")) {
+    jwt = await providerToken(env, db, jwt);
+    res = await postJSON(url, headers(jwt), payload);
+  }
+  if (res.status === 200) return { ok: true, env: envName };
   return verdict(res);
 }
 

@@ -97,17 +97,26 @@ export function installFetch() {
       return new Response(r.status === 200 ? null : JSON.stringify({ reason: r.reason }), { status: r.status });
     }
     if (["lordofpearls.xyz", "miningpoolstats.stream", "data.miningpoolstats.stream", "server.miningpoolstats.stream"].includes(u.hostname) ||
-        u.hostname === "prl-api.kryptex.network" && u.pathname === "/api/v1/pool/stats" ||
+        u.hostname === "pool.kryptex.com" && u.pathname === "/prl/api/v1/pool/stats" ||
         u.hostname === "pearl.herominers.com" && u.pathname === "/api/stats" ||
         u.hostname === "pearl.luckypool.io" && u.pathname === "/api/stats" ||
         u.hostname === "app.peryn.ai" && u.pathname === "/api/pool/live" ||
         u.hostname === "peryn.ai" && u.pathname === "/api/live" ||
-        u.hostname === "pearlfortune.org" && ["/api/v1/summary", "/api/v1/stats/pool-fee-rate"].includes(u.pathname)) {
+        u.hostname === "pearlfortune.org" && ["/api/v1/summary", "/api/v1/stats/pool-fee-rate"].includes(u.pathname) ||
+        u.hostname === "www.f2pool.com" && u.pathname === "/" ||
+        u.hostname === "pearl.jetskipool.ai" && u.pathname === "/api/stats" ||
+        u.hostname === "pearl.alphapool.tech" && u.pathname === "/api/stats" ||
+        u.hostname === "pearlhash.xyz" && u.pathname === "/api/stats" ||
+        u.hostname === "pearlhash.io" && ["/api/v1/pearl/pool", "/api/v1/pearl/blocks"].includes(u.pathname) ||
+        u.hostname === "api.main.skypool.xyz" && ["/v1/prl/overview", "/v1/prl/config", "/v1/prl/blocks"].includes(u.pathname) ||
+        u.hostname === "node.pearlhub.net" && (u.pathname === "/chain/blocks.json" || u.pathname.startsWith("/api/v2/block/"))) {
       state.overviewRequests.push({ url: String(url), headers: init.headers });
       return state.overview ? state.overview(u, init) : new Response("overview unavailable", { status: 503 });
     }
-    // Peryn's host also serves the overview and the daily Real Cost reads: only its miner endpoint is a poll.
-    if (state.pool && (POOL_HOSTS.includes(u.hostname) || u.hostname === "app.peryn.ai" && u.pathname.startsWith("/api/v1/miner/"))) {
+    // Peryn's and Pearlhash.io's hosts also serve the overview (and Peryn's the daily Real Cost reads): only their miner
+    // endpoints are polls.
+    if (state.pool && (POOL_HOSTS.includes(u.hostname) || u.hostname === "app.peryn.ai" && u.pathname.startsWith("/api/v1/miner/")
+        || u.hostname === "pearlhash.io" && u.pathname.startsWith("/api/v1/pearl/miner/"))) {
       state.polls.push({ url: String(url), headers: init.headers });
       return state.pool(u, init);
     }
@@ -129,7 +138,7 @@ export function installFetch() {
 }
 
 const POOL_HOSTS = ["pearl.alphapool.tech", "pearl.luckypool.io", "pearl.herominers.com", "pearlfortune.org",
-                    "pearlhash.xyz", "prl-api.kryptex.network", "www.f2pool.com", "pearl.jetskipool.ai"];
+                    "pearlhash.xyz", "pool.kryptex.com", "www.f2pool.com", "pearl.jetskipool.ai"];
 
 // ── worker ───────────────────────────────────────────────────────────────────
 

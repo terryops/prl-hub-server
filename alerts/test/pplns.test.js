@@ -1,6 +1,6 @@
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { pplnsPoint, extendPPLNSHistory, pplnsMeasurement, validPPLNSMeasurement, recordPPLNSSnapshot, readPoolLuck, luckWindows, sharedPayout, costEstimated, mergeEfforts, EFFORT_SOURCES, orphanWindow, validOrphans, attachLuck, extendChainOrphans, chainOrphanWindow, counterSeed, nodeOrphanWindow, validNodeBlocks, addressOwners, NODE_BLOCKS } from "../src/pplns.js";
+import { pplnsPoint, extendPPLNSHistory, pplnsMeasurement, validPPLNSMeasurement, recordPPLNSSnapshot, readPoolLuck, luckWindows, sharedPayout, costEstimated, mergeEfforts, EFFORT_SOURCES, extendPearlHashWork, orphanWindow, validOrphans, attachLuck, extendChainOrphans, chainOrphanWindow, counterSeed, nodeOrphanWindow, validNodeBlocks, addressOwners, NODE_BLOCKS, LONG_SPAN, PERYN_POOL, PERYN_STATS, extendPerynWork, perynOrphanWindow, perynPPLNSMeasurement } from "../src/pplns.js";
 import { makeEnv, setNow, restoreNow, T0, call, installFetch, tick } from "./helpers.js";
 
 afterEach(restoreNow);
@@ -86,7 +86,7 @@ test("PPLNS: gaps and counter changes leave a hole instead of restarting; corrup
     // Counting resumes from the new point, in a segment of its own.
     const resumed = extendPPLNSHistory(next, "alpha", "AlphaPool", { ...p, ts: p.ts + 300, blocks: p.blocks + 1 });
     assert.deepEqual(resumed.segments.at(-1), { start: p.ts, end: p.ts + 300, netPRL: .98, grossPRL: 1,
-      expectedPRL: 100 * 300 / DAY, work: 300 / DAY, blocks: 1, samples: 1 });
+      expectedPRL: 100 * 300 / DAY, expectedBlocks: 100 * 300 / DAY, work: 300 / DAY, blocks: 1, samples: 1 });
   }
   // Up to 30 minutes is still one observed interval.
   assert.equal(extendPPLNSHistory(h, "alpha", "AlphaPool", point(end + 1800)).segments.at(-1).end, end + 1800);
@@ -112,6 +112,67 @@ test("PPLNS: five days of observed time are required; holes extend the span up t
   let sparse = history(3);
   for (let ts = sparse.last.ts + 2.5 * DAY; ts <= T0 + 7 * DAY; ts += 300) sparse = extendPPLNSHistory(sparse, "alpha", "AlphaPool", point(ts));
   assert.equal(measure(sparse, sparse.last.ts), null);
+});
+
+/// A long-span pool's history (half-hour reads), kept for its span and a day.
+const longHistory = (days, changes = {}) => {
+  let value;
+  for (let ts = T0; ts <= T0 + days * DAY; ts += 1800) value = extendPPLNSHistory(value, "alpha", "AlphaPool", point(ts, changes), LONG_SPAN + DAY);
+  return value;
+};
+
+test("PPLNS: a long-span pool whose week is worth fewer than 100 blocks reads back up to 30 days", () => {
+  // 10 blocks' worth a day: a week is 70, too few; twenty days are 200.
+  const small = { hashPH: .1 }, end = T0 + 20 * DAY, h = longHistory(20, small);
+  assert.equal(pplnsMeasurement(h, end, effortFor(end)), null);
+  const long = pplnsMeasurement(h, end, effortFor(end), LONG_SPAN);
+  assert.equal(long.start, T0); assert.equal(long.end, end);
+  near(long.expectedBlocks, 200, 1e-6);
+  assert.ok(validPPLNSMeasurement(long, end));
+  // As far as the pool's list goes: twelve days are enough, nine are not.
+  near(pplnsMeasurement(h, end, effortFor(end, { since: end - 12 * DAY }), LONG_SPAN).expectedBlocks, 120, 1e-6);
+  assert.equal(pplnsMeasurement(h, end, effortFor(end, { since: end - 9 * DAY }), LONG_SPAN), null);
+  // A week worth 100 blocks stays a week.
+  const week = pplnsMeasurement(longHistory(20, { hashPH: .15 }), end, effortFor(end), LONG_SPAN);
+  assert.equal(week.start, end - 7 * DAY); near(week.expectedBlocks, 105, 1e-6);
+  // Never past the span: forty days of history read back thirty.
+  const far = T0 + 40 * DAY, h40 = longHistory(40, small), thirty = pplnsMeasurement(h40, far, effortFor(far, { since: far - 31 * DAY }), LONG_SPAN);
+  assert.equal(thirty.start, far - 30 * DAY); near(thirty.expectedBlocks, 300, 1e-6);
+  assert.ok(validPPLNSMeasurement(thirty, far));
+  assert.equal(validPPLNSMeasurement({ ...thirty, start: far - 31 * DAY }, far), false);
+  // The history keeps the span and a day; read with the usual keep it is trimmed to the fortnight again.
+  assert.equal(h40.segments[0].start, far - 31 * DAY);
+  assert.ok(h40.segments.length > 400 && h40.segments.length <= 31 * 24);
+  const trimmed = extendPPLNSHistory(h40, "alpha", "AlphaPool", point(far + 1800, small));
+  assert.ok(trimmed.segments[0].end > far + 1800 - 14 * DAY && trimmed.segments.length <= 400);
+  // Jetski is the long-span pool; its block list is kept as long.
+  const jetski = EFFORT_SOURCES["https://pearl.jetskipool.ai/"];
+  assert.equal(jetski.span, LONG_SPAN); assert.equal(jetski.keep, LONG_SPAN + DAY);
+  // Pearlhash.io (2026-12-10) is the other: about nine blocks a day, a week short of 100.
+  const phio = EFFORT_SOURCES["https://pearlhash.io/"];
+  assert.equal(phio.span, LONG_SPAN); assert.equal(phio.keep, LONG_SPAN + DAY);
+  assert.deepEqual(Object.entries(EFFORT_SOURCES).filter(([, s]) => s.span).map(([id]) => id), ["https://pearl.jetskipool.ai/", "https://pearlhash.io/"]);
+  const b = (h, ts) => [h, ts, 1, 0];
+  const kept = mergeEfforts({ since: T0, blocks: [b(1, T0), b(2, T0 + 20 * DAY)] }, [b(2, T0 + 20 * DAY), b(3, T0 + 25 * DAY)], T0 + 25 * DAY, false, jetski.keep);
+  assert.deepEqual(kept.blocks.map((x) => x[0]), [1, 2, 3]); assert.equal(kept.since, T0);
+});
+
+test("PPLNS: a snapshot keeps Jetski's history for 31 days and serves its long-span estimate", async () => {
+  const env = makeEnv(), end = T0 + 20 * DAY, id = "https://pearl.jetskipool.ai/"; setNow(end);
+  const put = (k, v) => env.DB.prepare("INSERT OR REPLACE INTO kv(k,v,ts) VALUES(?,?,?)").bind(k, JSON.stringify(v), end).run();
+  const pool = { ...row, id, name: "Jetski", hashrate: 1e14, lifetimeBlocks: point(end).blocks };
+  await put(`public:pplns:${id}`, { ...longHistory(20 - 1800 / DAY, { hashPH: .1 }), id, pool: "Jetski" });
+  await put(`public:effort:${id}`, effortFor(end));
+  await recordPPLNSSnapshot(env.DB, snapshot(end, { rows: [pool] }));
+  const stored = JSON.parse(env.DB.one(`SELECT v FROM kv WHERE k='public:pplns:${id}'`).v);
+  assert.equal(stored.segments[0].start, T0); assert.equal(stored.last.ts, end);
+  const [estimate] = (await readPoolLuck(env.DB, end)).pplns;
+  assert.equal(estimate.id, id); assert.equal(estimate.start, T0); near(estimate.expectedBlocks, 200, 1e-6);
+  // Another pool with the same history keeps the fortnight and gets no estimate from its week.
+  const other = { ...pool, id: "alpha", name: "AlphaPool" };
+  await put("public:pplns:alpha", { ...longHistory(20 - 1800 / DAY, { hashPH: .1 }), id: "alpha", pool: "AlphaPool" });
+  await recordPPLNSSnapshot(env.DB, snapshot(end, { rows: [other] }));
+  assert.ok(JSON.parse(env.DB.one("SELECT v FROM kv WHERE k='public:pplns:alpha'").v).segments[0].end > end - 14 * DAY);
 });
 
 test("PPLNS: luck is taken out — bad luck costs nothing, lost work and orphans do, a low display is capped", () => {
@@ -162,6 +223,31 @@ test("PPLNS: a capped pool's baseline is the reward its blocks paid, not the lat
   near((1 - pplnsMeasurement(h, end, effortFor(end, { effort: 1.5 })).ratio) * 100, 2, 1e-9);
   // Below the display (shares worth 80 a day for 80 found, the display expecting 100), the lost work stays.
   near((1 - pplnsMeasurement(h, end, effortFor(end, { effort: 1 })).ratio) * 100, (1 - .98 * .8) * 100, 1e-2);
+});
+
+test("PPLNS: luck is read over the same time as the work: a round still open, or begun before the window, is no lost work", () => {
+  // A week, then three hours without a block (chain and list alike): the open round's work is not lost, so the
+  // fee alone remains (whole efforts of the blocks found read 3.75%, as Pearl Fortune's 4.13% for 2.76% on 2026-11-23).
+  const end = T0 + 7 * DAY, quiet = end - 3 * 3600;
+  let h;
+  for (let ts = T0; ts <= end; ts += 300) h = extendPPLNSHistory(h, "alpha", "AlphaPool", point(ts, { blocks: 1000 + Math.floor((Math.min(ts, quiet) - T0) / 1080) }));
+  const open = pplnsMeasurement(h, end, effortFor(quiet));
+  assert.equal(open.poolBlocks, open.blocksSample); near(open.expectedBlocks, 700, 1e-6);
+  near(open.work, 700, 1e-9); near((1 - open.ratio) * 100, 2, 1e-9);
+  // Its next block, once listed, gives that round's own effort: 1.25 every 1,080 s, the same work.
+  near(pplnsMeasurement(h, end, { since: T0, blocks: [...effortFor(quiet).blocks, [99999, end + 600, (3 * 3600 + 600) / 1080 * 1.25, 0]] }).work, 700, 1e-9);
+  // The pool kept finding blocks the last three hours, but our chain counter has not credited them yet: the reading
+  // ends at the last block it has, so the blocks still to be credited count on neither side.
+  const behind = pplnsMeasurement(h, end, effortFor(end));
+  assert.equal(behind.blocksSample, 550); assert.equal(behind.poolBlocks, 550);
+  near(behind.work, 687.5, 1e-9); near((1 - behind.ratio) * 100, 2, 1e-9);
+  // Shares below the display (80 blocks' work a day where it expects 100): a list longer than the window counts only
+  // the part of the first round inside it, so the lost fifth reads exactly, not shifted by where the window cuts.
+  // (Ending on a block, 9 days and 5,400 s in; the window then starts at T0 + 2 days + 1 hour, inside a round.)
+  const nineEnd = T0 + 9 * DAY + 5400, cut = pplnsMeasurement(historyTo(nineEnd), nineEnd, effortFor(nineEnd, { effort: 1 }));
+  assert.equal(cut.start, T0 + 2 * DAY + 3600); assert.notEqual((cut.start - T0) % 1080, 0);
+  assert.equal(cut.poolBlocks, cut.blocksSample);
+  near(cut.ratio, .98 * .8, 1e-9);
 });
 
 test("PPLNS: the cost counts today's fee over the whole window, so a corrected fee shows at once", () => {
@@ -234,6 +320,15 @@ test("pool lists: before a short block list, the pool's own daily totals cover t
 
 test("pool lists: each source reads its own format; a block it cannot read discards the list", () => {
   const parse = (id, o) => EFFORT_SOURCES[id].parse(o);
+  // Pearlhash.io, 2026-12-10: found_at in seconds, effort (0.608 = 61% on its page), waiting / confirmed / orphaned.
+  const phio = { blocks: [
+    { height: 155036, hash: "12e2", found_at: 1796895656, status: "waiting", reward: "2105.76870986", network_difficulty: 8684498489, effort: 0.6082906538231536, finder: "prl1p7w" },
+    { height: 154990, hash: "a113", found_at: 1796887612, status: "confirmed", reward: "2106.05655952", network_difficulty: 8669642393, effort: 1.3166865799697582, finder: "prl1pzh" },
+    { height: 154980, hash: "b000", found_at: 1796886000, status: "orphaned", reward: "2106", network_difficulty: 8669642393, effort: 0.25, finder: "prl1pzh" }], next: 11 };
+  assert.deepEqual(parse("https://pearlhash.io/", phio), [[155036, 1796895656, 0.6082906538231536, 0], [154990, 1796887612, 1.3166865799697582, 0],
+    [154980, 1796886000, 0.25, 1]]);
+  assert.equal(parse("https://pearlhash.io/", { blocks: [{ ...phio.blocks[0], effort: null }] }), null);
+  assert.equal(parse("https://pearlhash.io/", { error: "not_found" }), null);
   // Pearl Fortune, 2026-10-20: created_at with its offset, effort, submit_status.
   const fortune = { data: { blocks: [
     { block_height: 130642, effort: 0.745947, submit_status: "accepted", created_at: "2026-10-20T15:40:25+08:00" },
@@ -245,13 +340,16 @@ test("pool lists: each source reads its own format; a block it cannot read disca
   assert.equal(parse("https://pearlfortune.org/", { data: { blocks: [{ ...fortune.data.blocks[0], effort: null }] } }), null);
   assert.equal(parse("https://pearlfortune.org/", { data: {} }), null);
   // Lucky Pool: hash:time:difficulty:shares:orphaned:reward:solo, then the height.
+  // On Pearl, Lucky Pool sets orphaned="0" and reward="0" on orphans (block 156256), with real round effort.
   const lucky = { pool: { blocks: [
     "0x46:1792483029:171447745753230980:26806814333337600:0:223933423463:0", "130651",
     "0xf0:1792482609:171341118807249100:246868926159585280:1:223935717656:0", "130647",
+    "0xf1:1797135575:171341118807249100:119253418689845373:0:0:0", "156256",
     "0xaa:1792482000:171341118807249100:171341118807249100:0:223935717656:1", "130640"] } };
   const l = parse(LUCKY, lucky);
-  assert.deepEqual(l.map((x) => [x[0], x[1], x[3]]), [[130651, 1792483029, 0], [130647, 1792482609, 1]]);
+  assert.deepEqual(l.map((x) => [x[0], x[1], x[3]]), [[130651, 1792483029, 0], [130647, 1792482609, 1], [156256, 1797135575, 1]]);
   near(l[0][2], 26806814333337600 / 171447745753230980); near(l[1][2], 246868926159585280 / 171341118807249100);
+  near(l[2][2], 119253418689845373 / 171341118807249100);
   assert.equal(parse(LUCKY, { pool: { blocks: ["0x46:1792483029:0:5:0:1:0", "130651"] } }), null);
   assert.equal(parse(LUCKY, { pool: { blocks: ["0x46:1792483029:1:5:0:1:0"] } }), null);
   // HeroMiners: /api/stats and get_blocks share hash:time:difficulty:shares:score:hash:status:reward:address:region:scheme.
@@ -273,14 +371,15 @@ test("pool lists: each source reads its own format; a block it cannot read disca
     { time: 1792470000, height: 130560, effort: 0.4, status: "accepted", lifecycle_status: "orphan" }] };
   assert.deepEqual(parse("https://pearl.jetskipool.ai/", jetski), [[130648, 1792482839, 1.8887246077672546, 0], [130560, 1792470000, 0.4, 1]]);
   assert.equal(parse("https://pearl.jetskipool.ai/", { recent_blocks_found: [{ ...jetski.recent_blocks_found[0], effort: null }] }), null);
-  // Lucky Pool's daily totals: date is the day's last second; a day with solo blocks is left out.
+  // Lucky Pool's daily totals: `block` is canonical blocks only (excludes `orphan`); total = block + orphan, work = block * effort + orphan.
   const stats = { avg7d: 1.04, data: [
     { date: 1792281599, effort: 0.9736, block: 31, solo: 0, orphan: 0, uncle: 0, label: "17-Oct" },
     { date: 1792367999, effort: 1.1596, block: 25, solo: 1, orphan: 0, uncle: 0, label: "18-Oct" },
-    { date: 1792454399, effort: 1.0303, block: 28, solo: 0, orphan: 1, uncle: 0, label: "19-Oct" }] };
+    { date: 1792454399, effort: 1.0303, block: 28, solo: 0, orphan: 1, uncle: 0, label: "19-Oct" },
+    { date: 1797206399, effort: 1.1584, block: 21, solo: 0, orphan: 1, uncle: 0, label: "13-Dec" }] };
   const d = EFFORT_SOURCES[LUCKY].parseDays(stats);
-  assert.deepEqual(d.map((x) => [x[0], x[1], x[3]]), [[1792195200, 31, 0], [1792368000, 28, 1]]);
-  near(d[0][2], 31 * .9736); near(d[1][2], 28 * 1.0303);
+  assert.deepEqual(d.map((x) => [x[0], x[1], x[3]]), [[1792195200, 31, 0], [1792368000, 29, 1], [1797120000, 22, 1]]);
+  near(d[0][2], 31 * .9736); near(d[1][2], 28 * 1.0303 + 1); near(d[2][2], 21 * 1.1584 + 1);
   assert.equal(EFFORT_SOURCES[LUCKY].parseDays({ data: [{ ...stats.data[0], date: 1792281000 }] }), null);
   assert.equal(EFFORT_SOURCES[LUCKY].parseDays({ data: [{ ...stats.data[0], effort: null }] }), null);
   assert.equal(EFFORT_SOURCES[LUCKY].days, "https://pearl.luckypool.io/api/block-stats");
@@ -293,7 +392,8 @@ test("PPLNS: missing hash, counters, fee or network work withholds a public samp
   for (const changes of [{ hashrate: null }, { hashrate: NaN }, { hashrate: -1 }, { lifetimeBlocks: null },
     { lifetimeBlocks: -1 }, { lifetimeBlocks: 1.1 }, { solo: true },
     { payouts: [{ scheme: "PPS", fee: 2 }] }, { payouts: [{ scheme: "PPLNS", fee: null }] },
-    { payouts: [{ scheme: "PPLNS", fee: 101 }] }]) assert.equal(pplnsPoint(snapshot(), { ...row, ...changes }), null);
+    { payouts: [{ scheme: "PPLNS", fee: 101 }] }, { share: 1.5e8 }]) assert.equal(pplnsPoint(snapshot(), { ...row, ...changes }), null);
+  assert.deepEqual(pplnsPoint(snapshot(), { ...row, share: .4 }), point(T0));
   for (const changes of [{ stale: true }, { network: null }, { network: { prlPerTHDay: 0, reward: 1 } }])
     assert.equal(pplnsPoint(snapshot(T0, changes), row), null);
 });
@@ -333,28 +433,49 @@ test("PPLNS: cached snapshots cannot extend coverage; reads stay address-free an
 
 test("PPLNS: cron records public observations every five minutes without a visiting client", async () => {
   setNow(T0);
-  const net = installFetch(), env = makeEnv();
+  const net = installFetch(), env = makeEnv(), alpha = "https://pearl.alphapool.tech/", address = "prl1palpha";
+  // Our node: a block every 235 s from two days before T0 (height 735 at T0, 736 five minutes on); every tenth pays
+  // AlphaPool, whose address the chain record already names.
+  const node = (t) => {
+    const blocks = [];
+    for (let h = 1; T0 - 2 * DAY + h * 235 <= t; h++) blocks.push([h, T0 - 2 * DAY + h * 235, h % 10 ? 1 : 0]);
+    return { v: 1, ts: t, tip: { height: blocks.at(-1)[0], time: blocks.at(-1)[1] }, from: blocks[0][1], miners: [address, "prl1pother"], blocks, stale: [] };
+  };
+  await env.DB.prepare("INSERT INTO kv (k, v, ts) VALUES ('public:chain-orphans:v1', ?, ?)")
+    .bind(JSON.stringify({ since: T0, orphans: [], counters: {}, owners: { [address]: alpha } }), T0).run();
+  await env.DB.prepare("INSERT INTO kv (k, v, ts) VALUES ('public:pool-blocks:v1', ?, ?)")
+    .bind(JSON.stringify({ v: 1, height: 1, counts: { [alpha]: 1000 }, seeded: [alpha] }), T0).run();
   net.overview = (url) => {
-    if (url.hostname !== "lordofpearls.xyz") return new Response("unavailable", { status: 503 });
-    if (url.pathname === "/pools") return new Response('<table class="section-table"><tr><th>Pool</th><th>Hashrate</th><th>Blocks</th><th>Fee</th><th>Payout</th></tr><tr><td><a href="https://pearl.alphapool.tech/">AlphaPool</a></td><td>1 PH/s</td><td>80</td><td>2%</td><td>PPLNS</td></tr></table>');
-    return Response.json({ ts: Date.now() / 1000, network: { difficulty: 1000, avg_block_time_s: 235 },
-      leaderboard: { recent_blocks: [{ reward: 1 }] },
-      lifetime: { top: [{ blocks: Date.now() / 1000 === T0 ? 1000 : 1001, pool: { url: "https://pearl.alphapool.tech/" } }] } });
+    const t = Date.now() / 1000;
+    if (url.hostname === "pearl.alphapool.tech") return Response.json({ feePercent: 2, payout_scheme: "PPLNS", pool: { hashrate: "1 PH/s", blocks24h: 80 } });
+    if (url.pathname === "/chain/blocks.json") return Response.json(node(t));
+    if (url.pathname.startsWith("/api/v2/block/")) return Response.json({ height: Number(url.pathname.split("/").pop()), difficulty: "1000", txs: [{ value: "100000000" }] });
+    return new Response("unavailable", { status: 503 });
   };
   await tick(env);
-  // Eight feeds (MPS data needs a successful page first; Kryptex, HeroMiners, Lucky Pool, Pearl Fortune and Peryn
-  // fail and are read once more), Pearl Fortune's fee rate and Peryn's launch state, read once. The chain's orphans
-  // come from the explorer page the table already read.
-  assert.equal(net.overviewRequests.length, 15);
+  // Our node's blocks and its tip block; ten pools, nine of which fail and are read once more (AlphaPool
+  // answers); Pearl Fortune's fee rate, Peryn's launch state, skypool's terms and blocks and PearlHash (delisted, read
+  // for the delisted view), read once; then the block lists of HeroMiners, Lucky Pool, Jetski and Pearlhash.io and
+  // Peryn's live stats (its PPLNS work), whose table reads failed. Nothing from the explorer.
+  // And HeroMiners' stats + Pearlhash.io's pool once more: their hourly PPS checks (heropps.js, pearlhashpps.js);
+  // failed, they are asked again five minutes on.
+  assert.equal(net.overviewRequests.length, 33);
+  assert.ok(!net.overviewRequests.some((r) => /lordofpearls|miningpoolstats|prlscan/.test(r.url)));
   // Written by the time the cron run returns, though the overview hands the bookkeeping to waitUntil.
-  const first = env.DB.one("SELECT v FROM kv WHERE k LIKE 'public:pplns:%'");
+  const first = env.DB.one(`SELECT v FROM kv WHERE k = 'public:pplns:${alpha}'`);
   assert.ok(first); assert.equal(JSON.parse(first.v).segments.length, 0);
+  // Its 72 blocks up to 6 deep (heights 10–720) on the 1000 it was seeded with.
+  const count = () => JSON.parse(env.DB.one("SELECT v FROM kv WHERE k = 'public:pool-blocks:v1'").v).counts[alpha];
+  assert.equal(count(), 1072);
   setNow(T0 + 60); await tick(env);
-  assert.equal(net.overviewRequests.length, 15);
+  assert.equal(net.overviewRequests.length, 33);
   setNow(T0 + 300); await tick(env);
-  assert.equal(net.overviewRequests.length, 30);
-  const next = JSON.parse(env.DB.one("SELECT v FROM kv WHERE k LIKE 'public:pplns:%'").v);
-  assert.equal(next.segments.length, 1); assert.equal(next.segments[0].blocks, 1);
+  assert.equal(net.overviewRequests.length, 66);
+  // Height 730, AlphaPool's, reached six deep in those five minutes: its lifetime count and the segment's block.
+  assert.equal(count(), 1073);
+  const next = JSON.parse(env.DB.one(`SELECT v FROM kv WHERE k = 'public:pplns:${alpha}'`).v);
+  assert.equal(next.segments.length, 1);
+  assert.equal(next.segments[0].blocks, 1);
   assert.equal(env.DB.rows("SELECT * FROM groups").length, 0);
 });
 
@@ -446,10 +567,10 @@ test("pool lists: rejected and solo blocks on a pool's pages do not stall the ba
   assert.deepEqual(stored(hero).blocks.map((b) => b[0]), [...range(1, 70), ...range(80, 90)]);
 });
 
-test("pool lists: the block lists and the explorer's orphans are asked for at once; nothing of a delisted pool", async () => {
+test("pool lists: the block lists, PearlHash's rate and our node's blocks are asked for at once", async () => {
   const env = makeEnv(), end = T0 + DAY, hero = "https://pearl.herominers.com/";
   const rows = [{ ...row, id: hero, name: "HeroMiners", payouts: [{ scheme: "PROP", solo: false, fee: 0 }] },
-    { ...row, id: "https://pearlhash.xyz/", name: "PearlHash", payouts: [{ scheme: null, solo: false, fee: 1 }] }];
+    { ...row, id: "https://pearlhash.xyz/", name: "PearlHash", payouts: [{ scheme: "PROP", solo: false, fee: 1 }] }];
   const started = [];
   let open;
   const gate = new Promise((resolve) => { open = resolve; });
@@ -461,7 +582,7 @@ test("pool lists: the block lists and the explorer's orphans are asked for at on
   setNow(end);
   const done = recordPPLNSSnapshot(env.DB, snapshot(end, { rows, network: { ts: end, prlPerTHDay: .1, reward: 1, difficulty: 1000 } }), fetchJSON);
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(started.sort(), ["lordofpearls.xyz", "node.pearlhub.net", "pearl.herominers.com"]);
+  assert.deepEqual(started.sort(), ["node.pearlhub.net", "pearl.herominers.com", "pearlhash.xyz"]);
   open(); await done;
 });
 
@@ -566,7 +687,7 @@ test("chain orphans: a history seeds counter points back to its last hole, an ho
   assert.deepEqual(counterSeed(holed, null, holed.last.ts + 60), [[holed.last.ts, holed.last.blocks]]);
 });
 
-test("chain orphans: a PPS pool with no history starts its counter from the explorer's 24-hour count; the explorer's rate is not served", async () => {
+test("chain orphans: a PPS pool with no history starts its counter from its row's 24-hour count; the explorer is not read", async () => {
   const env = makeEnv(), id = "https://prl.kryptex.network/", end = T0 + 3 * DAY; setNow(end);
   const kryptex = { id, name: "Kryptex", solo: false, hashrate: 1e15, lifetimeBlocks: 5000, source: "lordofpearls", sampleDays: 1, blocksSample: 250,
     payouts: [{ scheme: "PPS+", solo: false, fee: 3, grossPerPH: 100, realFeePercent: null }] };
@@ -576,8 +697,8 @@ test("chain orphans: a PPS pool with no history starts its counter from the expl
   await recordPPLNSSnapshot(env.DB, snapshot(end, { rows: [kryptex] }), fetchJSON);
   const stored = JSON.parse(env.DB.one("SELECT v FROM kv WHERE k='public:chain-orphans:v1'").v);
   assert.deepEqual(stored.counters[id], [[end - DAY, 4750], [end, 5000]]);
-  // The explorer's orphans are recorded but not served: without our node, no rate (nor a summary row for this PPS pool).
-  assert.equal(stored.orphans.length, 4);
+  // The explorer's orphan list is not read any more (2026-11-18); without our node, no rate (nor a summary row for this PPS pool).
+  assert.equal(stored.orphans.length, 0);
   const summary = env.DB.one("SELECT v FROM kv WHERE k='public:pool-luck:v1'");
   assert.equal(summary ? JSON.parse(summary.v).rows.find((r) => r.id === id)?.orphans ?? null : null, null);
 });
@@ -630,6 +751,75 @@ test("luck: shared-reward contracts are sampled, including an unnamed scheme; PP
   for (const name of ["PPS", "PPS+", "FPPS", "SOLO", " pps "]) assert.equal(scheme(name), undefined);
   assert.equal(sharedPayout({ solo: true, payouts: [{ scheme: "PPLNS", fee: 1 }] }), null);
   assert.deepEqual(pplnsPoint(snapshot(), { ...row, payouts: [{ scheme: null, solo: false, fee: 2 }] }), point(T0));
+});
+
+// PearlHash: delisted at its request (2026-11-17); its record goes on for the owner's delisted view (overview.js).
+test("PearlHash: per UTC day, the blocks found and the blocks its share rate and its display each predict", () => {
+  // Difficulty 1000; a share rate of 0.01 units a second predicts 0.01 × 300 / 1000 = 0.003 blocks in five minutes.
+  const p = (ts, blocks, changes = {}) => ({ ts, blocks, diffRate: .01, display: .01 * 2 ** 48 * .915, difficulty: 1000, ...changes });
+  let w;
+  for (let ts = T0; ts <= T0 + DAY; ts += 300) w = extendPearlHashWork(w, p(ts, 1000 + Math.floor((ts - T0) / 30000)));
+  assert.equal(w.days.length, 2);
+  const [d0, d1] = w.days;
+  assert.equal(d0[0], T0); assert.equal(d0[1], DAY - 300); assert.equal(d1[0], T0 + DAY); assert.equal(d1[1], 300);
+  near(d0[3], .01 * (DAY - 300) / 1000); near(d0[4], d0[3] * .915);
+  assert.equal(d0[2] + d1[2], 2);
+  // A gap, a counter that went back or a jump leaves the interval out but keeps the point.
+  const end = w.last.ts;
+  for (const next of [p(end + 1801, 1002), p(end + 300, 1000), p(end + 300, 1100)]) {
+    const v = extendPearlHashWork(w, next);
+    assert.deepEqual(v.days, w.days); assert.equal(v.last.ts, next.ts);
+  }
+  // Repeated or older points and unreadable values change nothing.
+  assert.equal(extendPearlHashWork(w, p(end, 1002)), w);
+  assert.equal(extendPearlHashWork(w, p(end + 300, 1002, { diffRate: null })), w);
+  // Sixty days are kept.
+  let long;
+  for (let ts = T0; ts <= T0 + 70 * DAY; ts += 1800) long = extendPearlHashWork(long, p(ts, 1000));
+  assert.ok(long.days.length <= 61 && long.days[0][0] >= T0 + 10 * DAY - DAY);
+});
+
+test("PearlHash: a snapshot uses its own /api/stats read (else asks under its budget) and stores the day totals", async () => {
+  const env = makeEnv(), end = T0 + DAY;
+  const ph = { ...row, id: "https://pearlhash.xyz/", name: "PearlHash", payouts: [{ scheme: "PROP", solo: false, fee: 1 }] };
+  const asked = [];
+  const fetchJSON = async (url, budget) => { if (url === NODE_BLOCKS) return {}; asked.push([url, budget]); return { hashrate: 1.4e19, hashrate_diff_5m: 54000 }; };
+  const stored = () => JSON.parse(env.DB.one("SELECT v FROM kv WHERE k='public:pearlhash-work:v1'")?.v || "null");
+  const snap = (ts, blocks) => snapshot(ts, { rows: [{ ...ph, lifetimeBlocks: blocks }], network: { ts, prlPerTHDay: .1, reward: 1, difficulty: 4e7 } });
+  setNow(end); await recordPPLNSSnapshot(env.DB, snap(end, 500), fetchJSON);
+  assert.deepEqual(asked, [["https://pearlhash.xyz/api/stats", "PearlHash"]]);
+  assert.deepEqual(stored().days, []); assert.equal(stored().last.diffRate, 54000);
+  // The snapshot's own read of /api/stats is used as it is.
+  setNow(end + 300); await recordPPLNSSnapshot(env.DB, snap(end + 300, 501), fetchJSON,
+    { "https://pearlhash.xyz/api/stats": { hashrate: 1.4e19, hashrate_diff_5m: 54000 } });
+  assert.equal(asked.length, 1);
+  const [d] = stored().days;
+  assert.equal(d[0], end); assert.equal(d[1], 300); assert.equal(d[2], 1);
+  near(d[3], 54000 * 300 / 4e7); near(d[4], 1.4e19 * 300 / (4e7 * 2 ** 48));
+  // No fetcher (a cached read) or a failed read: nothing recorded, nothing else disturbed.
+  await recordPPLNSSnapshot(env.DB, snap(end + 600, 502));
+  assert.equal(stored().last.ts, end + 300);
+  setNow(end + 900); await recordPPLNSSnapshot(env.DB, snap(end + 900, 503), async () => { throw new Error("busy"); });
+  assert.equal(stored().last.ts, end + 300);
+  // Never in the public answer.
+  const { pplns, luck } = await readPoolLuck(env.DB, end + 900);
+  assert.ok(!JSON.stringify({ pplns, luck: [...luck] }).includes("diffRate"));
+});
+
+test("PearlHash: once five complete UTC days are recorded, the summary carries its block-count estimate", async () => {
+  const env = makeEnv(), ph = { ...row, id: "https://pearlhash.xyz/", name: "PearlHash", payouts: [{ scheme: "PROP", solo: false, fee: 1, grossPerPH: 80, realFeePercent: null }] };
+  // 125 blocks of work a day in shares for 80 found; PearlHash's own display is ignored by the rolling estimate.
+  const fetchJSON = async (url) => url === NODE_BLOCKS ? {} : { hashrate: 80 * 4e7 * 2 ** 48 / DAY, hashrate_diff_5m: 125 * 4e7 / DAY };
+  const snap = (ts) => snapshot(ts, { rows: [{ ...ph, lifetimeBlocks: point(ts).blocks }], network: { ts, prlPerTHDay: .1, reward: 1, difficulty: 4e7 } });
+  for (let ts = T0; ts <= T0 + 6 * DAY; ts += 300) { setNow(ts); await recordPPLNSSnapshot(env.DB, snap(ts), fetchJSON); }
+  const { pplns } = await readPoolLuck(env.DB, T0 + 6 * DAY);
+  assert.deepEqual(pplns.map((m) => m.pool), ["PearlHash"]);
+  assert.equal(pplns[0].theoryBasis, "accepted_share_work");
+  near(pplns[0].ratio, .99 * 0.64, 2e-3);
+  assert.equal(pplns[0].shareYield, undefined);
+  // A cached read (no fetcher) still uses the stored record.
+  setNow(T0 + 6 * DAY + 300); await recordPPLNSSnapshot(env.DB, snap(T0 + 6 * DAY + 300));
+  near((await readPoolLuck(env.DB, T0 + 6 * DAY + 300)).pplns[0].ratio, .99 * 0.64, 2e-3);
 });
 
 test("cost estimate: PPLNS and PROP by name; nothing else, an unnamed scheme included", async () => {
@@ -893,22 +1083,22 @@ test("node orphans: addresses are named by the explorer and the checked list, an
     "https://www.f2pool.com/");
 });
 
-test("node orphans: through the snapshot the node's rate is served, a tie is labelled chain, the explorer's orphans never count", async () => {
+test("node orphans: through the snapshot the node's rate is served, a tie is labelled chain, the explorer is never read", async () => {
   const end = T0 + 30 * DAY, hero = "https://pearl.herominers.com/";
   const lucky = { ...row, id: LUCKY, name: "Lucky Pool", lifetimeBlocks: 5000 };
   const heroRow = { ...row, id: hero, name: "HeroMiners", lifetimeBlocks: 4000 };
-  // The explorer lists one of Lucky's blocks as an orphan (as it did Pearl Fortune's 144502, which stayed on the main chain).
-  const lop = { lifetime: { top: [{ address: "prl1plucky", pool: { url: LUCKY } }, { address: "prl1phero", pool: { url: hero } }] },
-    orphans: { recent: [{ hash: H("9"), height: 4, detected_at: end - DAY, miner: "prl1plucky", pool: { url: LUCKY } }] } };
+  const owners = { prl1plucky: LUCKY, prl1phero: hero };
   const run = async (node, lists = {}) => {
     const env = makeEnv(); setNow(end);
     const put = (k, v) => env.DB.prepare("INSERT OR REPLACE INTO kv(k,v,ts) VALUES(?,?,?)").bind(k, JSON.stringify(v), end).run();
     for (const [id, list] of Object.entries(lists)) await put(`public:effort:${id}`, list);
+    // The payout addresses the record already names (learnOwners, or the explorer's names before 2026-11-18).
+    await put("public:chain-orphans:v1", { since: end - 8 * DAY, orphans: [], counters: {}, owners });
     const asked = [];
     const fetchJSON = async (url) => {
       asked.push(url);
       if (url === NODE_BLOCKS) { if (!node) throw new Error("down"); return node; }
-      return url.includes("lordofpearls") ? lop : {};
+      return {};
     };
     await recordPPLNSSnapshot(env.DB, snapshot(end, { rows: [lucky, heroRow] }), fetchJSON);
     const summary = JSON.parse(env.DB.one("SELECT v FROM kv WHERE k='public:pool-luck:v1'").v);
@@ -921,6 +1111,7 @@ test("node orphans: through the snapshot the node's rate is served, a tie is lab
   const ownLucky = effortFor(end, { since: end - 7 * DAY });
   let r = await run(node, { [LUCKY]: ownLucky });
   assert.ok(r.asked.includes(NODE_BLOCKS));
+  assert.ok(!r.asked.some((u) => u.includes("lordofpearls")));
   assert.deepEqual(r.by(LUCKY), { start: end - 7 * DAY, end, blocks: week(0), orphans: 0, source: "chain" });
   assert.deepEqual(r.by(hero), { start: end - 7 * DAY, end, blocks: week(1) + 1, orphans: 1, source: "chain" });
   assert.deepEqual(r.stored.owners, { prl1plucky: LUCKY, prl1phero: hero });
@@ -928,9 +1119,178 @@ test("node orphans: through the snapshot the node's rate is served, a tie is lab
   const ownHero = { ...effortFor(end, { since: end - 7 * DAY }), sourceVersion: 2 }; ownHero.blocks = ownHero.blocks.map((b, i) => i % 10 ? b : [b[0], b[1], b[2], 1]);
   r = await run(node, { [hero]: ownHero });
   assert.equal(r.by(hero).source, "pool"); assert.ok(r.by(hero).orphans > 1);
-  assert.equal(r.stored.orphans.length, 1); // still recorded, as a cross-check
+  assert.equal(r.stored.orphans.length, 0); // the explorer's list is no longer kept
   // Node unreachable: Lucky's own list; HeroMiners, with none, gets no rate (the explorer's is not served).
   r = await run(null, { [LUCKY]: ownLucky });
   assert.equal(r.by(LUCKY).source, "pool"); assert.equal(r.by(LUCKY).orphans, 0);
   assert.equal(r.by(hero), null);
+});
+
+// ── Peryn: its own share totals by hour / UTC day stand in for per-block effort ──────────────
+
+/// One app.peryn.ai/api/pool/live reply at `t`: every hour and day at `rate` H/s, its blocks by status.
+const perynLive = (t, { rate = 1e15, total = 1000, orphaned = 0, hourly, generated = t } = {}) => {
+  const hour = Math.floor(t / 3600) * 3600, day = Math.floor(t / DAY) * DAY, iso = (s) => new Date(s * 1000).toISOString();
+  return { generatedAt: iso(generated),
+    hourly: hourly ?? Array.from({ length: 25 }, (_, i) => ({ hour: iso(hour - (24 - i) * 3600).replace(".000", ""), hashrate: rate, blocks: 3 })),
+    history: Array.from({ length: 14 }, (_, i) => ({ day: iso(day - (13 - i) * DAY).slice(0, 10), hashrate: rate, blocks: 70 })),
+    blocks: { found: total - orphaned, byStatus: { submitted: 0, pending: 10, mature: total - orphaned - 10, orphaned, rejected: 0 } } };
+};
+/// A record of Peryn's work at `rate` H/s over (from, to], by hour or (`days`) by UTC day.
+const perynRecord = (from, to, rate = 1e15, { days = false, counts = [] } = {}) => {
+  const unit = days ? DAY : 3600, spans = [];
+  for (let s = Math.floor(from / unit) * unit; s < to; s += unit) spans.push([s, Math.min(s + unit, to), rate]);
+  return { v: 1, hours: days ? [] : spans, days: days ? spans : [], counts };
+};
+
+test("Peryn: its hourly and daily share totals and block counters are kept, the running hour replaced as it goes on", () => {
+  const t = T0 + 10 * DAY + 1800, hour = Math.floor(t / 3600) * 3600;
+  const first = extendPerynWork(undefined, perynLive(t, { total: 1000, orphaned: 10 }), t);
+  assert.equal(first.hours.length, 25);
+  assert.deepEqual(first.hours.at(-1), [hour, t, 1e15]); // the current hour, over the time it has run
+  assert.deepEqual(first.hours[0], [hour - 24 * 3600, hour - 23 * 3600, 1e15]);
+  assert.ok(first.days.every((d) => d[1] > t - 8 * DAY) && first.days.at(-1)[1] === t && first.days.length === 9);
+  assert.deepEqual(first.counts, [[t, 1000, 10]]);
+  // An hour later the hour that was running is whole; the counters keep a point an hour apart, and the latest.
+  let r = first;
+  for (let k = 1; k <= 14; k++) r = extendPerynWork(r, perynLive(t + k * 300, { total: 1000 + k, orphaned: 10 }), t + k * 300);
+  assert.deepEqual(r.hours.find((h) => h[0] === hour), [hour, hour + 3600, 1e15]);
+  assert.deepEqual(r.counts.map((c) => c[0]), [t, t + 12 * 300, t + 14 * 300]);
+  assert.deepEqual(r.counts.at(-1), [t + 14 * 300, 1014, 10]);
+  // A reply that is not fresh, or a time that does not move on: nothing changes.
+  assert.equal(extendPerynWork(r, perynLive(t + 14 * 300, { generated: t }), t + 14 * 300), r);
+  const same = extendPerynWork(r, perynLive(t + 14 * 300, { total: 1014, orphaned: 10 }), t + 14 * 300);
+  assert.deepEqual(same.counts, r.counts);
+  // A counter that went back starts the counters again; an hour list it cannot read keeps the hours stored.
+  const reset = extendPerynWork(r, perynLive(t + 15 * 300, { total: 15, orphaned: 0, hourly: [{ hour: "soon", hashrate: 1 }] }), t + 15 * 300);
+  assert.deepEqual(reset.counts, [[t + 15 * 300, 15, 0]]);
+  assert.deepEqual(reset.hours, r.hours);
+  // Kept for eight days.
+  const later = extendPerynWork(r, perynLive(t + 9 * DAY), t + 9 * DAY);
+  assert.ok(later.hours.every((h) => h[1] > t + DAY) && later.counts.every((c) => c[0] > t + DAY));
+});
+
+test("Peryn: its own orphan rate over the week comes from its block counters", () => {
+  const t = T0 + 10 * DAY;
+  const counts = Array.from({ length: 8 * 24 + 1 }, (_, h) => [t - 8 * DAY + h * 3600, 1000 + 3 * h, 10 + Math.floor(h / 24)]);
+  const w = perynOrphanWindow(perynRecord(t - DAY, t, 1e15, { counts }), t);
+  assert.deepEqual(w, { start: t - 7 * DAY, end: t, blocks: 7 * 24 * 3, orphans: 7, source: "pool" });
+  // Under a day of counters, too few blocks, or counters that stopped: none.
+  assert.equal(perynOrphanWindow(perynRecord(t - DAY, t, 1e15, { counts: counts.slice(-20) }), t), null);
+  assert.equal(perynOrphanWindow(perynRecord(t - DAY, t, 1e15, { counts: counts.map(([ts, , o]) => [ts, 1000, o > 10 ? 10 : o]) }), t), null);
+  assert.equal(perynOrphanWindow(perynRecord(t - DAY, t, 1e15, { counts: counts.slice(0, -2) }), t), null);
+});
+
+test("Peryn: luck is taken out by its own share totals — fee and orphans remain, a display above its shares is lost work", () => {
+  const end = T0 + 7 * DAY, h = history(7); // 80 blocks a day on chain where the display (1 PH/s) expects 100, 2% fee
+  const orphans = { start: end - 7 * DAY, end, blocks: 400, orphans: 4, source: "pool" };
+  const cost = (record, o = orphans) => { const m = perynPPLNSMeasurement(h, record, o, end); return m && (1 - m.ratio) * 100; };
+  // Its shares are its display: the chain's shortfall is luck. Left: the fee and 1% orphans (6 lost to 560 kept).
+  const even = perynPPLNSMeasurement(h, perynRecord(T0, end), orphans, end);
+  assert.equal(even.blocksSample, 560); assert.equal(even.orphans, 6); assert.equal(even.poolBlocks, 566);
+  assert.equal(even.theoryBasis, "pool_effort"); assert.ok(validPPLNSMeasurement(even, end));
+  near((1 - even.ratio) * 100, (1 - .98 * 560 / 566) * 100);
+  // The same from its daily totals (the first week after release), or hours and days together.
+  near(cost(perynRecord(T0, end, 1e15, { days: true })), (1 - .98 * 560 / 566) * 100);
+  const mixed = { ...perynRecord(T0, end, 1e15, { days: true }), hours: perynRecord(end - 2 * DAY, end).hours };
+  near(cost(mixed), (1 - .98 * 560 / 566) * 100);
+  // Shares above the display: capped at the fee and orphans. Shares at 80% of it: that work never became shares.
+  near(cost(perynRecord(T0, end, 1.5e15)), (1 - .98 * 560 / 566) * 100);
+  near(cost(perynRecord(T0, end, .8e15)), (1 - .98 * .8 * 560 / 566) * 100, 1e-6);
+  // Without orphans, at the fee alone.
+  near(cost(perynRecord(T0, end), { ...orphans, orphans: 0 }), 2);
+  // Its totals must cover most of the observed time; an orphan rate is needed; so are five days.
+  assert.equal(cost(perynRecord(end - 3 * DAY, end)), null);
+  assert.ok(cost(perynRecord(T0 + DAY / 2, end)) != null);
+  assert.equal(cost(perynRecord(T0, end), null), null);
+  assert.equal(cost(perynRecord(T0, end), { ...orphans, orphans: 400 }), null);
+  assert.equal(perynPPLNSMeasurement(history(4), perynRecord(T0, T0 + 4 * DAY), { ...orphans, start: T0 + 4 * DAY - 7 * DAY + DAY, end: T0 + 4 * DAY }, T0 + 4 * DAY), null);
+  assert.equal(perynPPLNSMeasurement(h, { v: 1, hours: [[1, 2, 3]], days: [], counts: [] }, orphans, end), null);
+});
+
+test("Peryn: through the snapshot its reply is recorded, its own orphans served, and a week later its PPLNS estimate", async () => {
+  const env = makeEnv();
+  const peryn = { ...row, id: PERYN_POOL, name: "Peryn", payouts: [{ scheme: "PPS+", solo: false, fee: 2 }, { scheme: "PPLNS", solo: false, fee: 1, grossPerPH: 80, realFeePercent: null }] };
+  // 80 blocks a day kept, one orphaned to every 99 kept; its shares are its display (1 PH/s).
+  const counter = (ts) => ({ total: point(ts).blocks + Math.floor((ts - T0) / (1080 * 99)), orphaned: Math.floor((ts - T0) / (1080 * 99)) });
+  const asked = [];
+  const fetchJSON = async (url, budget) => { asked.push([url, budget]); if (url === NODE_BLOCKS) return {}; if (url === PERYN_STATS) return perynLive(now, counter(now)); throw new Error(url); };
+  let now = T0;
+  const snap = (ts) => snapshot(ts, { rows: [{ ...peryn, lifetimeBlocks: point(ts).blocks }] });
+  // The snapshot's own read is used as it is; without it, asked for under Peryn's budget.
+  setNow(T0); await recordPPLNSSnapshot(env.DB, snap(T0), fetchJSON, { [PERYN_STATS]: perynLive(T0, counter(T0)) });
+  assert.deepEqual(asked.map((a) => a[0]), [NODE_BLOCKS]);
+  for (now = T0 + 300; now <= T0 + 7 * DAY; now += 300) { setNow(now); await recordPPLNSSnapshot(env.DB, snap(now), fetchJSON); }
+  assert.deepEqual(asked.find((a) => a[0] === PERYN_STATS), [PERYN_STATS, "Peryn"]);
+  const stored = JSON.parse(env.DB.one("SELECT v FROM kv WHERE k='public:peryn-work:v1'").v);
+  assert.ok(stored.hours.length > 7 * 24 && stored.counts.length > 7 * 24);
+  const end = now - 300, { pplns, luck } = await readPoolLuck(env.DB, end);
+  assert.deepEqual(pplns.map((m) => [m.pool, m.theoryBasis]), [["Peryn", "pool_effort"]]);
+  const orphans = luck.get(PERYN_POOL).orphans;
+  assert.equal(orphans.source, "pool"); assert.ok(orphans.orphans >= 5 && orphans.orphans <= 6);
+  near((1 - pplns[0].ratio) * 100, (1 - .99 * pplns[0].blocksSample / pplns[0].poolBlocks) * 100, 1e-9);
+  assert.ok(pplns[0].orphans >= 5 && pplns[0].orphans <= 6);
+  // A cached read (no fetcher) uses the stored record.
+  setNow(end + 60); await recordPPLNSSnapshot(env.DB, snap(end + 60));
+  assert.equal((await readPoolLuck(env.DB, end + 60)).pplns[0].pool, "Peryn");
+  // Served on its PPLNS payout; nothing of the record in the public answer.
+  const saved = snap(end + 60);
+  await env.DB.prepare("INSERT INTO kv(k,v,ts) VALUES(?,?,?)").bind("public:overview:v1", JSON.stringify(saved), end + 60).run();
+  const served = (await call(env, "GET", "/v1/pools")).body.rows.find((r) => r.id === PERYN_POOL);
+  const p = served.payouts.find((x) => x.scheme === "PPLNS");
+  near(p.realFeePercent, (1 - pplns[0].ratio) * 100, 1e-9);
+  assert.equal(served.payouts.find((x) => x.scheme === "PPS+").realFeePercent, null);
+  assert.ok(!JSON.stringify(served).includes("hours"));
+});
+
+test("PPLNS: upto truncation keeps expectedPRL/expectedBlocks consistent with ratio; expectedBlocks integrates per-segment reward; Pearlhash.io paginates via next cursor; carried rows skip history extension", async () => {
+  // 1. Decaying block reward (1 -> 0.90 over 7d, constant 100 expected blocks/day): exact expectedBlocks is 700, not ~736.
+  const end = T0 + 7 * DAY, reward = (ts) => 1 - 0.1 * (ts - T0) / (7 * DAY);
+  let h;
+  for (let ts = T0; ts <= end; ts += 300) h = extendPPLNSHistory(h, "alpha", "AlphaPool", point(ts, { reward: reward(ts), unit: 100 * reward(ts) }));
+  const m = pplnsMeasurement(h, end, effortFor(end, { effort: 1.25 }));
+  near(m.expectedBlocks, 700, 1e-6);
+  near(luckWindows(h, end)["7d"].expectedBlocks, 700, 1e-6);
+
+  // 2. Truncated window (upto credited[1]): returned expectedPRL/expectedBlocks match the truncated window used for ratio.
+  const quiet = end - 3 * 3600;
+  let hBehind;
+  for (let ts = T0; ts <= end; ts += 300) hBehind = extendPPLNSHistory(hBehind, "alpha", "AlphaPool", point(ts, { blocks: 1000 + Math.floor((Math.min(ts, quiet) - T0) / 1080) }));
+  const behind = pplnsMeasurement(hBehind, end, effortFor(end));
+  near(behind.expectedBlocks, 687.5, 1e-6);
+  near(behind.rawRatio, behind.netPRL / behind.expectedPRL * behind.work / behind.poolBlocks, 1e-12);
+  assert.equal(behind.feePercent, 2);
+
+  // 3. Pearlhash.io cursor backfill via `next` -> `before=<next>` until `next: null` stops polling older pages.
+  const env = makeEnv(), phio = "https://pearlhash.io/", phRow = { ...row, id: phio, name: "Pearlhash.io", payouts: [{ scheme: "PPLNS", solo: false, fee: 1 }] };
+  const mkBlock = (height) => ({ height, found_at: T0 + height * 3600, effort: 1, status: "confirmed" });
+  const asked = [];
+  const fetchJSON = async (url) => {
+    if (url === NODE_BLOCKS) return {};
+    asked.push(url);
+    const u = new URL(url);
+    const before = u.searchParams.get("before");
+    if (!before) return { blocks: [mkBlock(15), mkBlock(14), mkBlock(13)], next: 12 };
+    if (before === "12") return { blocks: [mkBlock(12), mkBlock(11), mkBlock(10)], next: null };
+    return { blocks: [], next: null };
+  };
+  const t1 = T0 + 20 * 3600;
+  setNow(t1); await recordPPLNSSnapshot(env.DB, snapshot(t1, { rows: [phRow] }), fetchJSON);
+  setNow(t1 + 300); await recordPPLNSSnapshot(env.DB, snapshot(t1 + 300, { rows: [phRow] }), fetchJSON);
+  setNow(t1 + 600); await recordPPLNSSnapshot(env.DB, snapshot(t1 + 600, { rows: [phRow] }), fetchJSON);
+  const stored = JSON.parse(env.DB.one(`SELECT v FROM kv WHERE k='public:effort:${phio}'`).v);
+  assert.deepEqual(stored.blocks.map((b) => b[0]), [10, 11, 12, 13, 14, 15]);
+  assert.equal(stored.cursor, undefined);
+  assert.deepEqual(asked.filter((u) => u.includes("before=")), ["https://pearlhash.io/api/v1/pearl/blocks?limit=100&before=12"]);
+
+  // 4. Carried stale hashrate does not extend history segments, yet preserves existing luck summary.
+  const env2 = makeEnv();
+  await env2.DB.prepare("INSERT INTO kv(k,v,ts) VALUES(?,?,?)").bind(`public:pplns:${LUCKY}`, JSON.stringify({ ...history(5), id: LUCKY, pool: "Lucky Pool" }), T0 + 5 * DAY).run();
+  const snapCarried = snapshot(T0 + 5 * DAY + 300, { rows: [{ ...row, id: LUCKY, name: "Lucky Pool", hashrate: 9e15, lifetimeBlocks: point(T0 + 5 * DAY + 300).blocks }] });
+  setNow(T0 + 5 * DAY + 300);
+  await recordPPLNSSnapshot(env2.DB, snapCarried, null, null, {}, new Set([LUCKY]));
+  const after = JSON.parse(env2.DB.one(`SELECT v FROM kv WHERE k='public:pplns:${LUCKY}'`).v);
+  assert.equal(after.last.ts, T0 + 5 * DAY); // did not integrate carried 9 PH/s
+  const luck = await readPoolLuck(env2.DB, T0 + 5 * DAY + 300);
+  assert.ok(luck.luck.get(LUCKY)?.windows?.["24h"]);
 });

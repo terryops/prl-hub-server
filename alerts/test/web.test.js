@@ -1,6 +1,6 @@
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import {
   makeEnv,
   call as rawCall,
@@ -13,7 +13,7 @@ import {
   tick,
 } from "./helpers.js";
 import { parseStats, reserveBudget } from "../src/poolstats.js";
-import { parseMiner, SOURCES } from "../src/pools.js";
+import { parseMiner, SOURCES, statsRequests } from "../src/pools.js";
 import { checkPayments, createOrder, orderSats } from "../src/orders.js";
 import { chainHeight } from "../src/chain.js";
 import worker from "../src/index.js";
@@ -230,6 +230,39 @@ test("full stats: Peryn matches Swift fixtures — 1h and 24h, owed + confirming
   assert.equal(parseStats("Peryn", [f("peryn_miner_empty.json")]).missing, true);
 });
 
+test("full stats: Pearlhash.io — its 5m / 30m / 3h / 24h, owed + pending, the lifetime paid total", () => {
+  const replies = ["pearlhashio_workers.json", "pearlhashio_balance.json", "pearlhashio_payments.json"].map(f);
+  const s = parseStats("Pearlhash.io", replies, 1796956100);
+  assert.deepEqual(s.windows, ["live", "m30", "h3", "day"]);
+  near(s.pending, 2.00942584 + 25.48804214);
+  near(s.paid, 359.04214001);
+  assert.equal(s.pendingKind, "pending");
+  near(s.rates.live, 795635934168787.6);
+  near(s.rates.day, 913125674447642.9);
+  near(value(s, "h3"), 821698432012366.9);
+  assert.deepEqual(s.workers.map((x) => [x.name, x.online]), [["rig-a", true], ["rig-b", true], ["rig-c", true], ["rig-d", false]]);
+  assert.deepEqual(Object.keys(s.workers[0].rates), ["live", "m30", "h3", "day"]);
+  assert.equal(s.workers[3].rates.live, 0);
+  // Balance and payments are optional: without them the account still reads, with nothing owed or paid.
+  const bare = parseStats("Pearlhash.io", [replies[0], null, null], 1796956100);
+  assert.deepEqual([bare.pending, bare.paid, bare.workers.length], [0, 0, 4]);
+  assert.equal(parseStats("Pearlhash.io", [f("pearlhashio_workers_empty.json"), { balance: "0.00000000", pending: "0.00000000" }, { paid: "0.00000000" }]).missing, true);
+  // Nothing connected any more, still owed: a known miner.
+  const owed = parseStats("Pearlhash.io", [f("pearlhashio_workers_empty.json"), { balance: "1.5", pending: "0" }, { paid: "0" }]);
+  assert.deepEqual([owed.missing, owed.pending, owed.workers.length], [undefined, 1.5, 0]);
+  assert.deepEqual(statsRequests("Pearlhash.io", "prl1abc"), ["https://pearlhash.io/api/v1/pearl/miner/prl1abc/workers",
+    "https://pearlhash.io/api/v1/pearl/miner/prl1abc/balance", "https://pearlhash.io/api/v1/pearl/miner/prl1abc/payments?limit=1"]);
+});
+
+test("full stats: HeroMiners after its 2026-11-18 rebuild reports plain H/s", () => {
+  const s = parseStats("HeroMiners", [f("herominers_miner_rebuilt.json")], 1790475200);
+  near(s.rates.live, 1e15);
+  near(s.rates.day, 6e14);
+  assert.deepEqual(s.workers.map((x) => [x.name, x.online, x.rates.live]), [["rig-a", true, 7e14], ["rig-b", false, 3e14]]);
+  assert.equal(s.pending, 0);
+  assert.equal(s.paid, 0);
+});
+
 test("full stats: definitive strangers and unconfirmed F2 estimate", () => {
   for (const [pool, file] of [
     ["AlphaPool", "alphapool_miner_empty.json"],
@@ -252,6 +285,49 @@ test("full stats: definitive strangers and unconfirmed F2 estimate", () => {
   ]);
   assert.equal(s.pending, 2.5);
   assert.equal(s.pendingKind, "todayEstimate");
+});
+
+// A stale connection doesn't count; a rig with none left is offline at 0; a live one that reports
+// nothing (a proxy) leaves live out so the 1h stands in. Before 2026-11-06 a rig was a single
+// connection with no measured rates.
+test("full stats: Pearl Fortune rigs from their connections and the pool's own measurement", () => {
+  const conn = { data: { workers: [
+    { worker: "a", sessions: [{ stale: false, reported_hashrate: 5 }, { stale: true, reported_hashrate: 7 }],
+      pool: { hashrate_1h: 4, observed_1h_s: 3600, hashrate_24h: 3, observed_24h_s: 0 } },
+    { worker: "b", sessions: [{ stale: true, reported_hashrate: 7 }], pool: { hashrate_1h: 6, observed_1h_s: 60 } },
+    { worker: "c", sessions: [{ stale: false, reported_hashrate: 9, reported_telemetry: { hashrate_source: "proxy" } }],
+      pool: { hashrate_1h: 8, observed_1h_s: 60 } },
+    { worker: "old", stale: false, reported_hashrate: 2 },
+  ] } };
+  const s = parseStats("Pearl Fortune", [{ data: { balance: { balance_atomic: 1 } } }, conn, null], T0);
+  const rig = (n) => s.workers.find((w) => w.name === n);
+  assert.deepEqual([rig("a").online, rig("a").rates], [true, { live: 5, hour: 4 }]);
+  assert.deepEqual([rig("b").online, rig("b").rates], [false, { live: 0, hour: 6 }]);
+  assert.deepEqual([rig("c").online, rig("c").rates], [true, { hour: 8 }]);
+  assert.deepEqual([rig("old").online, rig("old").rates], [true, { live: 2 }]);
+});
+
+// The app's PoolParsingTests decode these replies: what POST /v1/pool/stats sends for each pool's
+// recorded payloads. UPDATE_FIXTURES=1 rewrites them after a deliberate parseStats change.
+test("iOS fixtures: pearlhub_stats_*.json are the replies parseStats makes from the recorded payloads", () => {
+  const specs = [
+    ["alphapool", "AlphaPool", ["alphapool_miner_idle.json"], 1790475200],
+    ["luckypool", "Lucky Pool", ["luckypool_miner.json"], 1790475200],
+    ["herominers", "HeroMiners", ["herominers_miner.json"], 1790475200],
+    ["pearlfortune", "Pearl Fortune", ["pearlfortune_miner.json", "pearlfortune_connections.json", "pearlfortune_ledger.json"], 1790475200],
+    ["kryptex", "Kryptex", ["kryptex_workers.json", "kryptex_balance.json", "kryptex_payouts.json"], 1790475200],
+    ["jetski", "Jetski", ["jetski_miner.json"], 1792283530],
+    ["peryn", "Peryn", ["peryn_miner.json"], 1793781400],
+    ["pearlhashio", "Pearlhash.io", ["pearlhashio_workers.json", "pearlhashio_balance.json", "pearlhashio_payments.json"], 1796956100],
+    ["f2pool", "F2Pool", ["f2pool_workers.json", "f2pool_payouts.json", "f2pool_page.html"], 1790475200],
+  ];
+  for (const [name, pool, files, t] of specs) {
+    const s = parseStats(pool, files.map((x) => (x.endsWith("html") ? fixture(x) : f(x))), t);
+    const reply = `${JSON.stringify({ ok: true, pool, ts: t, ...s }, null, 1)}\n`;
+    const url = new URL(`../../Tests/Fixtures/pearlhub_stats_${name}.json`, import.meta.url);
+    if (process.env.UPDATE_FIXTURES) writeFileSync(url, reply);
+    assert.equal(readFileSync(url, "utf8"), reply, `${name}: run with UPDATE_FIXTURES=1`);
+  }
 });
 test("web data: validation, 502, 404 missing and per-IP shared read limit", async () => {
   const env = makeEnv();
@@ -407,7 +483,7 @@ test("orders: unique tail retry, repeat and concurrent checkout are idempotent",
   let tail = 3816;
   const res = await createOrder(env, gid, "ip", () => ++tail);
   const order = await res.json();
-  assert.equal(order.amount, "6.253818");
+  assert.equal(order.amount, "6.283818"); // 6.25 PRL + 0.03 for the withdrawal fee + tail
   const repeated = await call(env, "POST", "/v1/orders", undefined, headers);
   assert.equal(repeated.body.id, order.id);
   const gid2 = "c".repeat(64);
@@ -839,7 +915,7 @@ test("web Pro: $4.99 exact payment unlocks offline push; shared-address donation
   quote(env);
   const order = await (await createOrder(env, gid, "qa", () => 3817)).json();
   assert.equal(order.usd, 4.99);
-  assert.equal(order.sats, 624381700);
+  assert.equal(order.sats, 627381700, "the price plus 0.03 PRL for an exchange's withdrawal fee");
   const request = { subscription: await subscription(), rules: [], watches: [{ id: "watch", pool: "AlphaPool", addr, after: 600 }] };
   blockbook([transaction(500000000, 10)]);
   await checkPayments(env);
@@ -1189,4 +1265,20 @@ test("web housekeeping: old budgets and unpaid orders pruned despite missing pri
   // the upstream fails. Housekeeping removes only expired reservations.
   assert.equal(env.DB.one("SELECT k FROM kv WHERE k LIKE 'pb:%' AND ts < ?", T0 - 3600), null);
   assert.equal(env.DB.one("SELECT id FROM orders"), null);
+});
+test("web stats: every worker of a big farm, so the total is the account's (offline alerts still cap)", async () => {
+  const env = makeEnv();
+  setNow(T0);
+  const rigs = Array.from({ length: 1200 }, (_, i) => ({ worker: `r${String(i).padStart(4, "0")}`, scheme: "pps",
+    status: i % 3 ? "online" : "offline", last_share: T0 * 1000, avg_hashrate_30m: "1e14", avg_hashrate_3h: "2e14", avg_hashrate_24h: "3e14" }));
+  globalThis.fetch = async (u) => Response.json(String(u).includes("/v3/miner/workers/") ? { results: rigs } : {});
+  const r = await call(env, "POST", "/v1/pool/stats", { pool: "Kryptex", addr });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.workers.length, 1200);
+  assert.equal(r.body.partial, false);
+  near(value(r.body, "m30"), 1200e14);
+  near(value(r.body, "day"), 1200 * 3e14);
+  const watched = parseMiner("Kryptex", 200, JSON.stringify({ results: rigs }), T0);
+  assert.equal(watched.workers.length, 500);
+  assert.equal(watched.partial, true);
 });

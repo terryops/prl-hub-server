@@ -450,6 +450,80 @@ test("account: another native device receives the complete mining fleet and pref
 });
 
 
+test("account: device groups (sites with their own power price) travel in fleetSettings and are validated", async () => {
+  const f = boot(), a = await login(f);
+  grantPro(f.env.DB, a.user_id);
+  const rig = "11111111-1111-4111-8111-111111111111";
+  const groups = [
+    { id: "AAAAAAAA-0000-4000-8000-000000000001", name: "Data centre", power: "perKWh", kwhPrice: 0.35, fee: "perCard", feeAmount: 50,
+      currency: "CNY", fx: 7.2, budgetW: 9000, members: [rig.toUpperCase()] },
+    { id: "AAAAAAAA-0000-4000-8000-000000000002", name: "Office", power: "free", kwhPrice: 0, fee: "none", feeAmount: 0, members: [] },
+    // A mode a later client adds is kept, not refused: clients read it as the default.
+    { id: "AAAAAAAA-0000-4000-8000-000000000003", name: "Later", power: "solarTariff", kwhPrice: 0, fee: "weekly", feeAmount: 1, members: [] },
+  ];
+  const data = { ...configFixture(), fleetSettings: { powerBudgetW: 3000, powerBudgetEnabled: false, syncWPerTH: 1.8, selfDilution: false,
+    fxManual: false, manualFX: 7.2, rentEnabled: true, growthMode: "auto", rents: {}, groups },
+    devices: [{ id: rig, updated: Date.now(), name: "Rack", gpu: "RTX 5090", count: 8, rented: false, hoursPerDay: 24 }] };
+  assert.equal((await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 0, data }, a.credentials)).status, 200);
+  assert.deepEqual((await request(f.env, "GET", "/v1/account/config", undefined, a.credentials)).data.data.fleetSettings.groups, groups);
+  const g = groups[0];
+  for (const bad of [
+    "not a list", [{ ...g, members: ["no spaces allowed"] }], [{ ...g, kwhPrice: -1 }], [{ ...g, feeAmount: "50" }],
+    [{ ...g, budgetW: 0 }], [{ ...g, fx: 0 }], [{ ...g, name: "x".repeat(101) }], [{ ...g, power: 1 }], [g, { ...g }],
+    [{ ...g, seed: "never upload" }],
+  ]) {
+    const r = await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 1, data: { ...data, fleetSettings: { ...data.fleetSettings, groups: bad } } }, a.credentials);
+    assert.equal(r.status, 400, JSON.stringify(bad).slice(0, 80));
+  }
+  // A client from before groups drops the key: the account's groups stay. One that sends [] clears them.
+  const old = structuredClone(data); delete old.fleetSettings.groups; old.fleetSettings.sortKey = "hash";
+  assert.equal((await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 1, data: old }, a.credentials)).status, 200);
+  let stored = (await request(f.env, "GET", "/v1/account/config", undefined, a.credentials)).data.data.fleetSettings;
+  assert.equal(stored.sortKey, "hash"); assert.deepEqual(stored.groups, groups);
+  const cleared = structuredClone(data); cleared.fleetSettings.groups = [];
+  assert.equal((await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 2, data: cleared }, a.credentials)).status, 200);
+  stored = (await request(f.env, "GET", "/v1/account/config", undefined, a.credentials)).data.data.fleetSettings;
+  assert.deepEqual(stored.groups, []);
+  // A stale rev is still a conflict, not a write with the stored groups.
+  assert.equal((await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 1, data: old }, a.credentials)).status, 409);
+  const many = Array.from({ length: 101 }, (_, i) => ({ ...groups[1], id: `g-${i}` }));
+  assert.equal((await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 1, data: { ...data, fleetSettings: { ...data.fleetSettings, groups: many } } }, a.credentials)).status, 413);
+});
+
+
+test("account: a device's own power draw (watts) syncs, survives clients that don't know it, and clears with null", async () => {
+  const f = boot(), a = await login(f);
+  grantPro(f.env.DB, a.user_id);
+  const rig = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222";
+  const data = { ...configFixture(), devices: [
+    { id: rig, updated: Date.now(), name: "Peryn·rig1", gpu: "RTX 5090", count: 1, rented: false, hoursPerDay: 24,
+      customPearl: 2400, sourceKey: "peryn|prl1abc|rig1", watts: 2350 },
+    { id: box, updated: Date.now(), name: "Garage", gpu: "RTX 4090", count: 4, rented: false, hoursPerDay: 24, watts: null },
+  ] };
+  assert.equal((await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 0, data }, a.credentials)).status, 200);
+  let rows = (await request(f.env, "GET", "/v1/account/config", undefined, a.credentials)).data.data.devices;
+  assert.equal(rows[0].watts, 2350); assert.equal(rows[1].watts, null);
+  for (const bad of [-1, "2350", 1e8, true]) {
+    const r = await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 1, data: { ...data, devices: [{ ...data.devices[0], watts: bad }] } }, a.credentials);
+    assert.equal(r.status, 400, String(bad));
+  }
+  // An older client re-uploads the rows without the key (and renames one, its id in upper case): the override stays.
+  const old = structuredClone(data);
+  for (const d of old.devices) delete d.watts;
+  old.devices[0] = { ...old.devices[0], id: rig.toUpperCase(), name: "Renamed", updated: old.devices[0].updated + 1 };
+  assert.equal((await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 1, data: old }, a.credentials)).status, 200);
+  rows = (await request(f.env, "GET", "/v1/account/config", undefined, a.credentials)).data.data.devices;
+  assert.equal(rows[0].name, "Renamed"); assert.equal(rows[0].watts, 2350); assert.equal(Object.hasOwn(rows[1], "watts"), false);
+  // A client that knows the field clears it with null.
+  const cleared = structuredClone(old); cleared.devices[0].watts = null;
+  assert.equal((await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 2, data: cleared }, a.credentials)).status, 200);
+  rows = (await request(f.env, "GET", "/v1/account/config", undefined, a.credentials)).data.data.devices;
+  assert.equal(rows[0].watts, null);
+  // A stale rev never writes the stored override back: it is a conflict.
+  assert.equal((await request(f.env, "PUT", "/v1/account/config", { schema_version: 1, rev: 1, data: old }, a.credentials)).status, 409);
+});
+
+
 test("account: free sign-in never enables cloud reads or writes; verified Pro unlocks sync and revocation stops it", async () => {
   const f = boot(), a = await login(f), data = configFixture();
   assert.equal((await request(f.env, "GET", "/v1/account", undefined, a.credentials)).data.pro, false);

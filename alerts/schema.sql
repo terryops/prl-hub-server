@@ -60,6 +60,11 @@ CREATE TABLE IF NOT EXISTS live (
   last_push  INTEGER
 );
 -- original_transaction_id: migrations/0001_hardening.sql
+-- ended_at (the worker sent the activity's "end" itself, just before iOS's 8 h): migrations/0021_live_broadcast.sql
+
+-- 锁屏盯盘 on iOS 18+ (2.1.17+): table `live_subs` (one row per app install: push-to-start token, hourly
+-- broadcast bucket, localized attributes) is created by migrations/0021_live_broadcast.sql. Its nine APNs
+-- broadcast channels per environment sit in kv 'live_channels:<env>:<topic>' (tools/apns-channels-init.mjs).
 
 -- One price per minute, pruned to the last 26 h (5m/1h/24h change).
 -- src: 'safetrade' (pushed ticker) or 'median' (fallback); changes compare
@@ -83,7 +88,10 @@ CREATE TABLE IF NOT EXISTS prices (
 -- Small shared state: the APNs provider JWT, per-device test-push throttle,
 -- the latest pushed SafeTrade quote (k = 'safetrade'), the /v1/price reply
 -- the last tick built (k = 'price'), pools resting after a 429 (k = 'rest:<pool>',
--- ts = until), what APNs made of a tick's 掉线提醒 pushes (k = 'sent:<t>', a week).
+-- ts = until), what APNs made of a tick's 掉线提醒 pushes (k = 'sent:<t>', a week),
+-- 锁屏盯盘 broadcasts: the nine channel ids per environment (k = 'live_channels:<env>:<topic>', a JSON
+-- array), the price last broadcast (k = 'live_bcast_state') and the last hour whose activities were
+-- renewed (k = 'live_rollover_done') — src/live-broadcast.js.
 CREATE TABLE IF NOT EXISTS kv (
   k  TEXT PRIMARY KEY,
   v  TEXT NOT NULL,

@@ -11,11 +11,16 @@
 const STALE = 600;
 export const TIMEOUT_MS = 8_000;
 export const MAX_BODY = 2_000_000;
-/// Workers tracked per miner; a longer list is cut (by name) and read as partial.
+/// Workers tracked per miner by the offline alerts (each one's state is stored in D1); a longer list is cut
+/// (by name) and read as partial. /v1/pool/stats returns every worker: a cut list under-counts the total.
 export const MAX_WORKERS = 500;
 export const UA = "PearlHubAlerts/1.0 (+https://pearlhub.net)";
 /// The name tracked for a worker the pool lists without one (i18n.js shows it localized).
 export const ANON = "(unnamed)";
+/// HeroMiners reported every hashrate >>32 (the pool ≈803 M for 3.45 EH/s, one GPU ≈52 k) until its
+/// 2026-11-18 rebuild, which reports plain H/s (the pool ≈3.7e18, one GPU ≈1e14). `poolRate` is the
+/// pool's own rate from the same reply: from 1e12 on it is H/s — read >>32 it would be 45× the network.
+export const heroHashScale = (poolRate) => (poolRate >= 1e12 ? 1 : 2 ** 32);
 
 const num = (v) => {
   if (typeof v === "number") return Number.isFinite(v) ? v : 0;
@@ -36,6 +41,9 @@ export const jetskiName = (v) => {
 // Each pool: `url(addr)` (+ `headers`), `gone` — the HTTP statuses that mean "no
 // such miner here" — and `parse(json, now)` → { workers, partial? } | MISSING.
 // A worker is { name, online, last } — last = unix s of its last share, or null.
+// Kryptex's PRL API. prl-api.kryptex.network (used since 2026-09, when this host served a JS challenge) stopped
+// answering around 2026-12-04 18:30 UTC; the pool's own site now reads the same paths here, with no challenge.
+export const KRYPTEX_API = "https://pool.kryptex.com/prl/api";
 export const SOURCES = {
   AlphaPool: {
     url: (a) => `https://pearl.alphapool.tech/api/miner/${a}`,
@@ -100,8 +108,10 @@ export const SOURCES = {
     },
   },
   Kryptex: {
-    // 200 with an empty list for an address that never mined here.
-    url: (a) => `https://prl-api.kryptex.network/api/v3/miner/workers/${a}`,
+    // 200 with an empty list for an address that never mined here. About 540 B a worker: a farm of
+    // 3,453 workers answered 1.85 MB on 2026-12-07, close to MAX_BODY.
+    url: (a) => `${KRYPTEX_API}/v3/miner/workers/${a}`,
+    maxBody: 4_000_000,
     parse(o, now) {
       return {
         workers: list(o.results).map((w) => {
@@ -148,6 +158,23 @@ export const SOURCES = {
       };
     },
   },
+  "Pearlhash.io": {
+    // pearlhash.io (listed 2026-12-10; the delisted PearlHash was pearlhash.xyz). 200 with zero rates and no
+    // workers for an address that never mined here, 400 for one it can't parse. Each worker carries the pool's
+    // own `online` flag and its last share (unix s).
+    url: (a) => `https://pearlhash.io/api/v1/pearl/miner/${a}/workers`,
+    parse(o, now) {
+      const rigs = list(o.workers), h = o.hashrate;
+      if (!Array.isArray(o.workers) && !(h && typeof h === "object")) throw new Error("no data");
+      if (!rigs.length && !["avg_5m", "avg_30m", "avg_3h", "avg_24h"].some((k) => num(h?.[k]) > 0)) return MISSING;
+      return {
+        workers: rigs.map((w) => {
+          const last = stamp(num(w.last_share_at));
+          return { name: text(w.name), online: typeof w.online === "boolean" ? w.online : last != null && now - last < STALE, last };
+        }),
+      };
+    },
+  },
   F2Pool: {
     // The account's read-only page; `addr` is "<key>" or "<key>/<account>".
     // X-Requested-With is what makes it answer JSON instead of the HTML page.
@@ -182,7 +209,11 @@ export function statsRequests(pool, a) {
       const base = primary.replace(/\/connections$/, "");
       return [base, primary, `${base}/ledger`];
     }
-    case "Kryptex": return [primary, `https://prl-api.kryptex.network/api/v1/miner/balance/${p}`, `https://prl-api.kryptex.network/api/v1/miner/payouts/${p}/stats`];
+    case "Kryptex": return [primary, `${KRYPTEX_API}/v1/miner/balance/${p}`, `${KRYPTEX_API}/v1/miner/payouts/${p}/stats`];
+    case "Pearlhash.io": {
+      const base = primary.replace(/\/workers$/, "");
+      return [primary, `${base}/balance`, `${base}/payments?limit=1`];   // `paid` is the total, whatever the page
+    }
     case "F2Pool": {
       const base = primary.split("&action=")[0];
       const acct = encodeURIComponent(a.includes("/") ? a.slice(a.indexOf("/") + 1) : "");
@@ -233,7 +264,7 @@ export function parseMiner(pool, status, body, now) {
   return normalizeWorkers(out);
 }
 
-export function normalizeWorkers(out) {
+export function normalizeWorkers(out, max = MAX_WORKERS) {
   // One name, one worker: a second session of the same worker is online if either is.
   const byName = new Map();
   for (const w of out.workers) {
@@ -246,8 +277,8 @@ export function normalizeWorkers(out) {
   }
   let workers = [...byName.values()];
   let partial = !!out.partial;
-  if (workers.length > MAX_WORKERS) {
-    workers = workers.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, MAX_WORKERS);
+  if (workers.length > max) {
+    workers = workers.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, max);
     partial = true;
   }
   return { workers, partial };

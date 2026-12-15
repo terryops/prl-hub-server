@@ -3,14 +3,20 @@ import {
   sanitizeTarget,
   readCapped,
   UA,
-  TIMEOUT_MS,
   MAX_BODY,
   SOURCES,
   normalizeWorkers,
   statsRequests,
   DELISTED,
+  heroHashScale,
 } from "./pools.js";
 import { cached, sha256, webJson as json, now } from "./http.js";
+import { noteHealth } from "./health.js";
+// How long a read of the pool may take: as long as a client waits for this reply (web/src/api.ts, which the
+// Android app shares; the iOS app and widget wait less). A read that outlives a client still fills the cache
+// for its next try (cached() hands the build to waitUntil). Peryn's miner endpoint took 16 s on 2026-12-07,
+// twice the 8 s the 掉线提醒 polls allow.
+export const STATS_TIMEOUT_MS = 30_000;
 const n = (v) => {
   const x = typeof v === "string" ? Number(v.replace(/,/g, "")) : v;
   return typeof x === "number" && Number.isFinite(x) ? x : 0;
@@ -99,14 +105,16 @@ export function parseStats(pool, replies, t = now()) {
       )
     )
       return { missing: true };
+    // The pool's own rate rides along since the rebuild; a reply without it says by the address's own rates.
+    const k = heroHashScale(n(st.poolHashrate) || Math.max(n(st.hashrate), n(st.hashrate_1h), n(st.hashrate_24h)));
     s.rates = {
-      live: n(st.hashrate) * 2 ** 32,
-      hour: n(st.hashrate_1h) * 2 ** 32,
-      day: n(st.hashrate_24h) * 2 ** 32,
+      live: n(st.hashrate) * k,
+      hour: n(st.hashrate_1h) * k,
+      day: n(st.hashrate_24h) * k,
     };
     s.pending = (n(st.balance) + pending) / 1e8;
     s.paid = (n(st.paid) || paid) / 1e8;
-    s.workers = withRates(rows(o.workers), (w) => ({ live: n(w.hashrate) * 2 ** 32, hour: n(w.hashrate_1h) * 2 ** 32, day: n(w.hashrate_24h) * 2 ** 32 }));
+    s.workers = withRates(rows(o.workers), (w) => ({ live: n(w.hashrate) * k, hour: n(w.hashrate_1h) * k, day: n(w.hashrate_24h) * k }));
 
   } else if (pool === "Pearl Fortune") {
     const d = o.data,
@@ -176,6 +184,17 @@ export function parseStats(pool, replies, t = now()) {
     s.pending = n(o.balance?.owedPrl) + n(o.balance?.pendingPrl);
     s.paid = n(o.balance?.paidPrl);
     s.workers = withRates(rows(o.workers), (w) => ({ hour: n(w.hashrate1h), day: n(w.hashrate24h) }));
+  } else if (pool === "Pearlhash.io") {
+    // Its own 5-minute, 30-minute, 3-hour and 24-hour averages, for the account and for each worker. Amounts are
+    // text in PRL: the balance it owes (paid from 1 PRL) + what is still pending; `paid` is the lifetime total.
+    const pending = n(extra?.balance) + n(extra?.pending), paid = n(third?.paid);
+    if (identities.missing && !pending && !paid) return { missing: true };
+    const rate = (h) => ({ live: n(h?.avg_5m), m30: n(h?.avg_30m), h3: n(h?.avg_3h), day: n(h?.avg_24h) });
+    s.windows = ["live", "m30", "h3", "day"];
+    s.rates = rate(o.hashrate);
+    s.pending = pending;
+    s.paid = paid;
+    s.workers = withRates(rows(o.workers), (w) => rate(w.hashrate));
   } else if (pool === "F2Pool") {
     const d = o.originData;
     if (!d) return { missing: true };
@@ -197,7 +216,8 @@ export function parseStats(pool, replies, t = now()) {
     s.workers = withRates(rows(d.workers), (w) => ({ m15: n(w.hashrate) * 1e12, day: n(w.hashrate_last_day) * 1e12 }));
     s.partial = n(d.worker_length_all) > s.workers.length;
   } else throw new Error("unknown pool");
-  const normalized = normalizeWorkers({ workers: s.workers, partial: s.partial });
+  // Every worker: the clients total the per-worker rates, so a cut list would under-count the account.
+  const normalized = normalizeWorkers({ workers: s.workers, partial: s.partial }, Infinity);
   s.workers = normalized.workers;
   s.partial = normalized.partial;
   s.workers.sort((a, b) => Number(b.online) - Number(a.online) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -247,18 +267,20 @@ export async function poolStats(env, body, ctx, ip = "?") {
                 ...(!html ? SOURCES[pool].headers : {}),
               },
               redirect: "manual",
-              signal: AbortSignal.timeout(TIMEOUT_MS),
+              signal: AbortSignal.timeout(STATS_TIMEOUT_MS),
             });
             if (
               i === 0 &&
               (SOURCES[pool].gone || []).includes(r.status)
             )
               return { missing: true };
-            if (r.status !== 200) throw new Error("upstream");
+            if (r.status !== 200) throw Object.assign(new Error("upstream"), { status: r.status });
             const text = await readCapped(r, SOURCES[pool].maxBody || MAX_BODY);
             return html ? text : JSON.parse(text);
           }),
         );
+        // 数据源掉线提醒 (health.js): did the pool answer for this miner?
+        await noteHealth(env.DB, [[`miner:${pool}`, replies[0].status === "fulfilled", replies[0].reason]], t);
         if (replies[0].status === "rejected") throw new Error("upstream");
         if (replies[0].value.missing) return { ok: true, missing: true };
         const partial = replies.some((r) => r.status === "rejected");

@@ -69,7 +69,7 @@ PAY_ADDRESS_PREVIOUS = "prl1pmkyxyht58rzhe7cj9ha7ncpm6r28x6g0htq93ffs5hsh7lqsxj7
 PAY_ADDRESS_SINCE = "1792116000"
 PRO_USD = "4.99"
 PAY_CONFIRMATIONS = "1"
-# VAPID_PRIVATE and ADMIN_TOKEN belong in secrets, never here.
+# VAPID_PRIVATE, ADMIN_TOKEN and DELISTED_VIEW_KEY (the delisted view's key, /v1/pools) belong in secrets, never here.
 VAPID_PUBLIC = "BOd5xDMZB2WQlBxW2X4Y37bumOxAYgzBFvZTcXPeJFsaPbmB5UCMIau2vDUCxzJjUZShhPhTW8X5FHSwxppiy_0"
 VAPID_SUBJECT = "https://pearlhub.net/"
 # Enable only after the sending domain, Turnstile and account secrets are ready.

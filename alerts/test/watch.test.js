@@ -28,8 +28,29 @@ const plain = (o) => JSON.parse(JSON.stringify(o));
 
 // ── pools ────────────────────────────────────────────────────────────────────
 
-test("pools: the nine pools the app monitors, by the app's names", () => {
-  assert.deepEqual([...POOLS].sort(), ["AlphaPool", "F2Pool", "HeroMiners", "Jetski", "Kryptex", "Lucky Pool", "Pearl Fortune", "PearlHash", "Peryn"]);
+test("pools: the ten pools the app monitors, by the app's names", () => {
+  assert.deepEqual([...POOLS].sort(), ["AlphaPool", "F2Pool", "HeroMiners", "Jetski", "Kryptex", "Lucky Pool", "Pearl Fortune", "PearlHash", "Pearlhash.io", "Peryn"]);
+});
+
+test("pools: Pearlhash.io — the pool's own online flag, unix stamps; zeros are missing; the delisted PearlHash stays delisted", () => {
+  const r = parseMiner("Pearlhash.io", 200, fx("pearlhashio_workers.json"), 1796956100);
+  assert.deepEqual(r.workers.map((w) => [w.name, w.online, w.last]), [
+    ["rig-a", true, 1796956086], ["rig-b", true, 1796956090], ["rig-c", true, 1796956086], ["rig-d", false, 1796950668],
+  ]);
+  assert.equal(r.partial, false);
+  assert.deepEqual(parseMiner("Pearlhash.io", 200, fx("pearlhashio_workers_empty.json"), 0), { missing: true });
+  assert.throws(() => parseMiner("Pearlhash.io", 400, '{"error":"bad_request","message":"This is not a wallet address of the coin."}', 0), /http 400/);
+  // Not its reply (an error body under 200, a challenge's JSON): a failed poll, never a stranger.
+  assert.throws(() => parseMiner("Pearlhash.io", 200, '{"error":"not_found"}', 0), /no data/);
+  // Mining, its list not out yet: a known miner with no workers.
+  assert.deepEqual(parseMiner("Pearlhash.io", 200, '{"hashrate":{"avg_24h":5e13},"workers":[]}', 0), { workers: [], partial: false });
+  // No `online`: a share in the last 10 minutes.
+  const odd = JSON.stringify({ hashrate: {}, workers: [{ name: "", last_share_at: 1000 }, { name: "a", last_share_at: 100 }] });
+  assert.deepEqual(parseMiner("Pearlhash.io", 200, odd, 1200).workers, [{ name: "—", online: true, last: 1000 }, { name: "a", online: false, last: 100 }]);
+  const a = "prl1p7777777777777777777777777777777777777777777777777777777777";
+  assert.equal(sanitizeTarget("Pearlhash.io", a), a);
+  assert.equal(sanitizeTarget("pearlhash.io", a), null);
+  assert.ok(DELISTED.has("PearlHash") && !DELISTED.has("Pearlhash.io"));
 });
 
 test("pools: Peryn — the pool's own online flag (RIG004 is off a minute after its last share), ISO stamps; zeros are missing", () => {
@@ -497,7 +518,7 @@ test("watch: a worker offline for 10 min is pushed once; coming back and droppin
 
   await tick(env);
   assert.equal(net.polls.length, 1);
-  assert.equal(net.polls[0].url, `https://prl-api.kryptex.network/api/v3/miner/workers/${addr(1)}`);
+  assert.equal(net.polls[0].url, `https://pool.kryptex.com/prl/api/v3/miner/workers/${addr(1)}`);
   assert.match(net.polls[0].headers["user-agent"], /^PearlHubAlerts\//);
   assert.deepEqual(plain(sub(env, tok(1))), { told: "{}", base: 1 });
   assert.deepEqual(miner(env), { workers: '{"a":0,"b":0}', tried_at: T0, checked_at: T0, missing: 0 });
@@ -900,7 +921,7 @@ test("watch: each pool has its own cap per tick; the backlog just takes more tic
   await watch(env, tok(9), [K("k", { addr: addr(999) })]);
   await tick(env);
   const hosts = (from) => net.polls.slice(from).reduce((m, p) => (m[new URL(p.url).hostname] = (m[new URL(p.url).hostname] || 0) + 1, m), {});
-  assert.deepEqual(hosts(0), { "pearl.luckypool.io": 60, "prl-api.kryptex.network": 1 });
+  assert.deepEqual(hosts(0), { "pearl.luckypool.io": 60, "pool.kryptex.com": 1 });
   await at(env, T0 + 60);
   assert.deepEqual(hosts(61), { "pearl.luckypool.io": 20 });
   await at(env, T0 + 120);

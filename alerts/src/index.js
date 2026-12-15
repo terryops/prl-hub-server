@@ -9,11 +9,15 @@
 //                     and the ones a device was told about that are back online;
 //                     then 到账提醒: read the new blocks and push the devices whose
 //                     address they paid (income-watch.js)
+//                     then 数据源掉线提醒 (health.js): every source read this minute and
+//                     since, each step of this cron
+//   GET    /v1/health                     when the cron last got that far (the watchdog,
+//                                         tools/watchdog.mjs, pings with X-Pearl-Watchdog)
 //   GET    /v1/price/history              24h same-source price history
 //          /v1/price/history?span=…       Daily close (7d / 30d / 90d; SafeTrade / Gate / Coinbase / Kraken)
 //   GET    /v1/network/history?span=…     sampled D1 history (24h / 7d / 30d / all)
 //   GET    /v1/fx                         thirteen USD exchange rates
-//   GET    /v1/pools                      public comparison and network yield
+//   GET    /v1/pools                      public comparison and network yield (X-Delisted-View: + delisted pools, Peryn's tiers)
 //   POST   /v1/pool/stats, /v1/address    read-only pool / chain queries (body identifiers)
 //   POST   /v1/address/income             chain receipts excluding monitored self-transfers
 //   POST   /v1/tx                         one transaction by txid (status, fee, inputs/outputs);
@@ -46,6 +50,9 @@
 //   PUT    /v1/live/:token                register a 锁屏盯盘 Live Activity push token, or (topic
 //                                         'android') an Android phone's FCM registration for its ticker
 //   DELETE /v1/live/:token                forget it (activity ended)
+//   PUT    /v1/live-sub/:install_id       锁屏盯盘 on iOS 18+ (2.1.17+): the install's push-to-start token
+//                                         and broadcast bucket — the worker renews its activity every
+//                                         8 h (live-broadcast.js); DELETE: the user switched it off
 //   POST   /v1/ingest/safetrade           SafeTrade ticker from the push script
 //                                         (bearer INGEST_TOKEN; see price.js)
 //   POST   /v1/asn/:secret                App Store Server Notifications V2 (refund / revoke)
@@ -86,12 +93,17 @@ import { fcmConfigured, sendData as fcmSend, liveData } from "./fcm.js";
 import { sha256, json, now, cached } from "./http.js";
 import { pruneGroups, pruneEmptyGroups } from "./groupstore.js";
 import { logError } from "./log.js";
+import { checkHealth, healthBeat, failure } from "./health.js";
 import { revokeApple } from "./apple.js";
 import { income } from "./income.js";
 import { fx } from "./fx.js";
 import { markets } from "./markets.js";
 import { networkHistory, sampleNetwork } from "./network.js";
 import { realFees, refreshRealFees } from "./realfees.js";
+import { refreshHeroFees } from "./heropps.js";
+import { refreshPearlhashIOFees } from "./pearlhashpps.js";
+import { refreshMinerReleases, minerReleases } from "./miners.js";
+import { refreshGpuHashrate, gpuHashrate } from "./gpuhash.js";
 import { longPriceHistory, parseSafeTradeCandles } from "./pricehistory.js";
 import { authRoutes, authenticate, enabled as accountsEnabled, authCleanup } from "./auth.js";
 import { accountRoutes, claimPush, pushOwner, releasePush } from "./account.js";
@@ -102,6 +114,7 @@ import gpuCatalog from "../../Sources/PRLMonitor/gpus.json" with { type: "json" 
 import { getConfig as accountConfig, putConfig as saveAccountConfig } from "./account-config.js";
 import { syncPaid, bindApple } from "./entitlements.js";
 import { playConfigured, playPurchase, playHousekeeping } from "./play.js";
+import { putLiveSub, deleteLiveSub, tickLiveBroadcast, subClaim, INSTALL_RE } from "./live-broadcast.js";
 // Last, so its own imports don't move other modules ahead in the bundle (esbuild names collisions by that order).
 import { scanIncome, sanitizeIncome, upsertIncome } from "./income-watch.js";
 
@@ -124,6 +137,7 @@ const SENT_KEEP = 7 * 86400;        // how long a tick's push outcomes stay read
 const LIVE_PUSH_FOR = 8 * 3600;     // iOS ends a Live Activity after 8 h…
 const LIVE_KEEP = 12 * 3600;        // …and removes it from the Lock Screen by 12 h
 const LIVE_HEARTBEAT = 10 * 60;     // re-push an unchanged price this often (stale date)
+const LIVE_END_AHEAD = 10 * 60;     // an iOS activity gets its "end" this long before iOS ends it (live.ended_at)
 const LIVE_ANDROID = "android";     // live.topic of an Android phone's ticker (FCM; putAndroidLive)
 const HISTORY_KEEP = 26 * 3600;
 const DEFERRED_KEEP = 48 * 3600;    // a queued alert older than this is dropped
@@ -181,11 +195,13 @@ const priceReply = (usd, ts, src, change) =>
 
 // ── cron ─────────────────────────────────────────────────────────────────────
 
-async function tick(env) {
+async function tick(env, health = []) {
   const db = env.DB;
   const t = now();
   const prev = await lastPrice(db);
   const [quotes, st] = await Promise.all([fetchQuotes(), pushedSafeTrade(db, t)]);
+  for (const [name, q] of Object.entries(quotes)) health.push([`price:${name}`, q != null, "no quote"]);
+  health.push(["price:safetrade", st != null, "no fresh push"]);
   const px = combine(quotes, prev && t - prev.ts <= PREV_MAX_AGE ? prev.usd : null, st);
   if (!px) {
     console.log("no price", JSON.stringify({ ...quotes, safetrade: st }));
@@ -217,6 +233,7 @@ async function tick(env) {
     catch (e) { console.error("deferred", e && e.stack ? e.stack : String(e)); }
   }
   try { await pushLive(env, db, t, px.usd, change); } catch (e) { console.error("live", e && e.stack ? e.stack : String(e)); }
+  try { await tickLiveBroadcast(env, db, t, px.usd, change); } catch (e) { console.error("live broadcast", e && e.stack ? e.stack : String(e)); }
   if (dead.size) await db.batch([...dead].flatMap((token) => forget(db, token)));
   if (minute % 3600 === 0) {
     try { await checkIdle(env, db, t); } catch (e) { console.error("idle", e && e.stack ? e.stack : String(e)); }
@@ -370,25 +387,34 @@ async function pushLive(env, db, t, usd, change) {
   const apns = apnsConfigured(env), fcm = fcmConfigured(env);
   if (!apns && !fcm) return;
   const { results } = await db
-    .prepare("SELECT token, env, topic, reg, last_usd, last_push FROM live WHERE started_at > ?")
-    .bind(t - LIVE_PUSH_FOR)
+    .prepare("SELECT token, env, topic, reg, last_usd, last_push, started_at FROM live WHERE started_at > ? AND ended_at IS NULL")
+    .bind(t - LIVE_KEEP)
     .all();
+  // An iOS activity near its 8 h (or past it, not ended yet) gets one "end" that takes it off the Lock
+  // Screen at once — instead of a stale card for up to 4 more hours. Android tickers stop on their own.
+  const ending = (r) => r.topic !== LIVE_ANDROID && r.started_at <= t - (LIVE_PUSH_FOR - LIVE_END_AHEAD);
   // Android tickers (topic 'android') go over FCM, Live Activities over APNs; each only when configured.
-  const due = results.filter((r) => (r.topic === LIVE_ANDROID ? fcm : apns) &&
-    (r.last_usd !== usd || !r.last_push || t - r.last_push >= LIVE_HEARTBEAT));
+  const due = results.filter((r) => (r.topic === LIVE_ANDROID ? fcm : apns) && (ending(r) ||
+    (r.started_at > t - LIVE_PUSH_FOR && (r.last_usd !== usd || !r.last_push || t - r.last_push >= LIVE_HEARTBEAT))));
   const state = { usd, change1h: change[3600], change24h: change[86400], at: t };
   const payload = { aps: { timestamp: t, event: "update", "content-state": state, "stale-date": t + 15 * 60 } };
+  const endPayload = { aps: { timestamp: t, event: "end", "content-state": state, "dismissal-date": t } };
   const deliverLive = (r) => r.topic === LIVE_ANDROID
     ? r.reg ? fcmSend(env, r.reg, liveData(state), { priority: r.last_usd === usd ? 5 : 10, ttl: 300 }) : { ok: false, drop: true, reason: "no registration" }
-    : send(env, db, { token: r.token, env: r.env, topic: r.topic }, payload, { pushType: "liveactivity", priority: r.last_usd === usd ? 5 : 10, ttl: 300 });
+    : ending(r)
+      ? send(env, db, { token: r.token, env: r.env, topic: r.topic }, endPayload, { pushType: "liveactivity", priority: 10, ttl: 4 * 3600 })
+      : send(env, db, { token: r.token, env: r.env, topic: r.topic }, payload, { pushType: "liveactivity", priority: r.last_usd === usd ? 5 : 10, ttl: 300 });
   const sent = await Promise.allSettled(due.map(async (r) =>
     await accountPushAllowed(db, r.token) ? deliverLive(r) : { ok:false, drop:true, reason:"account device revoked" }));
   const writes = [db.prepare("DELETE FROM live WHERE started_at < ?").bind(t - LIVE_KEEP)];
   sent.forEach((s, i) => {
     const r = due[i];
     const out = s.status === "fulfilled" ? s.value : { ok: false, retry: true, reason: String(s.reason) };
-    if (out.ok) writes.push(db.prepare("UPDATE live SET last_usd = ?, last_push = ?, env = ? WHERE token = ?").bind(usd, t, out.env, r.token));
+    if (out.ok) writes.push(db.prepare("UPDATE live SET last_usd = ?, last_push = ?, env = ?, ended_at = ? WHERE token = ?")
+      .bind(usd, t, out.env, ending(r) ? t : null, r.token));
     else if (out.drop) writes.push(db.prepare("DELETE FROM live WHERE token = ?").bind(r.token));
+    // An "end" APNs refuses for good isn't tried again every minute.
+    else if (ending(r) && out.fail) writes.push(db.prepare("UPDATE live SET ended_at = ? WHERE token = ?").bind(t, r.token));
     else console.log("live retry", r.token.slice(0, 8), out.status, out.reason);
   });
   await db.batch(writes);
@@ -597,7 +623,7 @@ async function registrationPro(env, jws, session) {
 /// As with price alerts, delivery is at most once: what is about to be pushed is
 /// committed as told first, and put back only if APNs didn't take the push for a
 /// transient reason.
-async function pollWatches(env) {
+async function pollWatches(env, health = []) {
   const db = env.DB;
   const t = now();
   const started = Date.now();
@@ -636,6 +662,7 @@ async function pollWatches(env) {
     }
   };
   await Promise.all(Array.from({ length: POLL_PARALLEL }, runner));
+  for (const { m, res } of polled) health.push([`miner:${m.pool}`, res.ok, res.status ? `HTTP ${res.status}` : res.reason]);
 
   let failed = 0, missing = 0;
   const writes = polled.map(({ m, res }) => {
@@ -1190,16 +1217,21 @@ async function route(req, env, ctx) {
     const [body, bad] = await readJSON(req, MAX_SEND_BODY);
     return bad || sendTx(env, body, ip);
   }
-  if ((["/v1/price/history", "/v1/pools", "/v1/pool-fees", "/v1/fx", "/v1/markets", "/v1/network/history"].includes(path) && req.method === "GET") || (["/v1/pool/stats", "/v1/address", "/v1/address/income", "/v1/tx"].includes(path) && req.method === "POST")) {
+  if ((["/v1/price/history", "/v1/pools", "/v1/pool-fees", "/v1/fx", "/v1/markets", "/v1/network/history", "/v1/miners", "/v1/gpu-hashrate"].includes(path) && req.method === "GET") || (["/v1/pool/stats", "/v1/address", "/v1/address/income", "/v1/tx"].includes(path) && req.method === "POST")) {
     if (env.RL_READ && !(await env.RL_READ.limit({ key: ip })).success) return json({ ok: false, error: "rate limited" }, 429);
     if (path === "/v1/fx") return fx(env, ctx);
+    if (path === "/v1/miners") return minerReleases(env);
+    if (path === "/v1/gpu-hashrate") return gpuHashrate(env);
     if (path === "/v1/markets") return markets(env, ctx);
     if (path === "/v1/price/history") return url.searchParams.has("span") ? longPriceHistory(env, url.searchParams.get("span"), ctx) : priceHistory(env, ctx);
     if (path === "/v1/network/history") return networkHistory(env, url.searchParams.get("span") || "7d", ctx);
     // Old clients describe shared-reward costs as luck-corrected and cannot show
     // a count interval. Only capable clients opt into the rolling estimate.
-    if (path === "/v1/pools") return overview(env, ctx, url.searchParams.get("real_cost") === "rolling");
-    if (path === "/v1/pool-fees") return realFees(env);
+    // X-Delisted-View: the owner's key (secret DELISTED_VIEW_KEY) keeps the rows of pools delisted at their request
+    // and Peryn's Founding Miners' Real Cost tier.
+    const ownerView = async () => req.headers.has("x-delisted-view") && await secretOK(req.headers.get("x-delisted-view"), env.DELISTED_VIEW_KEY);
+    if (path === "/v1/pools") return overview(env, ctx, url.searchParams.get("real_cost") === "rolling", await ownerView());
+    if (path === "/v1/pool-fees") return realFees(env, await ownerView());
     const [body, bad] = await readJSON(req, MAX_DEVICE_BODY);
     return bad || (path === "/v1/address/income" ? income(env, body, ctx) : path === "/v1/address" ? address(env, body, ctx) : path === "/v1/tx" ? tx(env, body, ctx, ip) : poolStats(env, body, ctx, ip));
   }
@@ -1253,6 +1285,10 @@ async function route(req, env, ctx) {
     }
   }
 
+  if (path === "/v1/health" && req.method === "GET") {
+    if (env.RL_READ && !(await env.RL_READ.limit({ key: ip })).success) return json({ ok: false, error: "rate limited" }, 429);
+    return json(await healthBeat(env.DB, req.headers.has("x-pearl-watchdog")), 200, { "cache-control": "no-store" });
+  }
   if (parts[1] === "price" && parts.length === 2 && req.method === "GET") return getPrice(env, req, ctx);
   if (parts[1] === "ingest" && parts[2] === "safetrade" && parts.length === 3 && req.method === "POST") {
     return ingestSafeTrade(req, env);
@@ -1284,6 +1320,23 @@ async function route(req, env, ctx) {
       await env.DB.prepare("DELETE FROM live WHERE token = ?").bind(token).run();
       return json({ ok: true });
     }
+  }
+
+  // 锁屏盯盘 on iOS 18+: as /v1/live, keyed by the install instead of an activity's token.
+  if (parts[1] === "live-sub" && parts.length === 3 && (req.method === "PUT" || req.method === "DELETE")) {
+    const id = parts[2].toLowerCase();
+    if (!INSTALL_RE.test(id)) return json({ error: "bad install id" }, 400);
+    const owner = await pushOwner(req, env, subClaim(id));
+    if (!owner) return json({ error: "unauthorized" }, 401);
+    if (env.RL) {
+      const { success } = await env.RL.limit({ key: ip });
+      if (!success) return json({ error: "rate limited" }, 429);
+    }
+    if (req.method === "DELETE") return deleteLiveSub(env, id);
+    const [body, bad] = await readJSON(req, MAX_LIVE_BODY);
+    if (bad) return bad;
+    const session = owner.session || await authenticate(req, env);
+    return putLiveSub(env, id, body, session, { registrationPro, pushActive: PUSH_ACTIVE, topics: topicsOf(env) });
   }
 
   if (parts[1] === "devices" && parts.length >= 3) {
@@ -1319,6 +1372,8 @@ async function route(req, env, ctx) {
   return json({ error: "not found" }, 404);
 }
 
+const ownerTell = () => null;
+
 export default {
   async fetch(req, env, ctx) {
     try {
@@ -1329,27 +1384,39 @@ export default {
     }
   },
   async scheduled(_event, env) {
+    // What each step made of it, for 数据源掉线提醒 (health.js), last in the run.
+    const health = [];
+    const ran = (name, e) => health.push([`cron:${name}`, !e, failure(e)]);
     try {
-      await tick(env);
+      await tick(env, health);
+      ran("price");
+    } catch (e) {
+      ran("price", e);
+      throw e;
     } finally {
       // 掉线提醒 runs after the price work and whatever became of it: a tick with
       // no price, or one that threw, still checks the pools.
-      try { await pollWatches(env); } catch (e) { console.error("watch", e && e.stack ? e.stack : String(e)); }
-      try { await checkPayments(env); } catch (e) { logError("payment check failed", e, env); }
-      try { await sampleNetwork(env); } catch (e) { logError("network sampling failed", e, env); }
+      try { await pollWatches(env, health); ran("watches"); } catch (e) { ran("watches", e); console.error("watch", e && e.stack ? e.stack : String(e)); }
+      try { await checkPayments(env); ran("payments"); } catch (e) { ran("payments", e); logError("payment check failed", e, env); }
+      try { await sampleNetwork(env); ran("network"); } catch (e) { ran("network", e); logError("network sampling failed", e, env); }
       // After the order check and the network sample: reading blocks can take a while.
-      try { await scanIncome(env, { forget }); } catch (e) { logError("income scan failed", e, env); }
-      try { await refreshRealFees(env); } catch { console.error("real-fee refresh unavailable"); }
+      try { await scanIncome(env, { forget }); ran("income"); } catch (e) { ran("income", e); logError("income scan failed", e, env); }
+      try { await refreshRealFees(env); ran("realfees"); } catch (e) { ran("realfees", e); console.error("real-fee refresh unavailable"); }
+      try { await refreshHeroFees(env); ran("herofees"); } catch (e) { ran("herofees", e); console.error("real-fee refresh unavailable"); }
+      try { await refreshPearlhashIOFees(env); ran("pearlhashiofees"); } catch (e) { ran("pearlhashiofees", e); console.error("real-fee refresh unavailable"); }
+      try { await refreshMinerReleases(env); ran("miners"); } catch (e) { ran("miners", e); console.error("miner release refresh unavailable"); }
+      try { await refreshGpuHashrate(env); ran("gpu"); } catch (e) { ran("gpu", e); console.error("gpu hashrate refresh unavailable"); }
       // Public PPLNS windows grow continuously even when no client opens the pool page.
       if (Math.floor(now() / 60) % 5 === 0) {
         // Work the overview hands to waitUntil (the luck bookkeeping) is awaited here: a cron run
         // ends with its handler.
         try {
           const pending = [];
-          await overview(env, { waitUntil(p) { pending.push(Promise.resolve(p).catch(() => {})); } });
+          const res = await overview(env, { waitUntil(p) { pending.push(Promise.resolve(p).catch(() => {})); } });
           await Promise.all(pending);
+          ran("overview", res.ok ? null : { status: res.status });
         }
-        catch { console.warn("public PPLNS overview unavailable"); }
+        catch (e) { ran("overview", e); console.warn("public PPLNS overview unavailable"); }
       }
       // Web housekeeping also runs when every price source is down.
       const t = now();
@@ -1362,10 +1429,12 @@ export default {
           pruneGroups(env.DB, t),
           prunePurchases(env.DB,t),
           ...authCleanup(env.DB, t),
-        ]); } catch (e) { logError("web prune failed", e, env); }
+        ]); ran("prune"); } catch (e) { ran("prune", e); logError("web prune failed", e, env); }
         // Google Play refunds / chargebacks, and acknowledgements that failed at purchase time.
-        try { await playHousekeeping(env); } catch (e) { logError("play housekeeping failed", e, env); }
+        try { await playHousekeeping(env); ran("play"); } catch (e) { ran("play", e); logError("play housekeeping failed", e, env); }
       }
+      // Last: record upstream source health.
+      try { await checkHealth(env, health, ownerTell(env)); } catch (e) { logError("health check failed", e, env); }
     }
   },
 };

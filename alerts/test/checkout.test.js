@@ -312,20 +312,23 @@ test("payments: an order quoted before the pay address changed is matched on the
   }
 });
 
-test("payments: an exchange's 0.01 PRL withdrawal fee taken from the amount still settles the order, exact amounts first", async () => {
+test("payments: an exchange's withdrawal fee (0.01-0.03 PRL) taken from the amount still settles the order, exact amounts first", async () => {
   const env = makeEnv({ PAY_ADDRESS: addr });
   setNow(T0); chain(); price(env);
   const order = await (await createOrder(env, gid, "ip", () => 3817)).json();
+  // $5 at $0.8 is 6.25 PRL; the order asks 0.03 more for the fee.
+  assert.equal(order.sats, 628381700);
+  assert.equal(order.amount, "6.283817");
   const pay = (sats, txid) => ({ txid, confirmations: 1, blockHeight: 1001, blockTime: T0 + 60,
     vin: [{ addresses: ["sender"], value: String(sats + 100) }], vout: [{ addresses: [addr], value: String(sats) }] });
-  // Other shortfalls (0.02, 0.005 PRL) and a confirmation at the quoted tip match nothing.
+  // Shortfalls outside 0.01-0.03 PRL (0.005, 0.0301), overpaying, and a confirmation at the quoted tip match nothing.
   const stale = { ...pay(order.sats - 1_000_000, "f".repeat(64)), blockHeight: 1000 };
-  chain([pay(order.sats - 2_000_000, "d".repeat(64)), pay(order.sats - 500_000, "e".repeat(64)), stale]);
+  chain([pay(order.sats - 500_000, "d".repeat(64)), pay(order.sats - 3_010_000, "e".repeat(64)), pay(order.sats + 1_000_000, "9".repeat(64)), stale]);
   setNow(T0 + 60); await checkPayments(env);
   assert.equal(env.DB.one("SELECT status FROM orders WHERE id = ?", order.id).status, "pending");
-  assert.equal(env.DB.one("SELECT COUNT(*) n FROM payments WHERE order_id IS NULL").n, 3);
-  // Exactly 0.01 short: paid.
-  const tx = pay(order.sats - 1_000_000, "c".repeat(64));
+  assert.equal(env.DB.one("SELECT COUNT(*) n FROM payments WHERE order_id IS NULL").n, 4);
+  // Gate's 0.021 short: paid.
+  const tx = pay(order.sats - 2_100_000, "c".repeat(64));
   chain([tx]);
   setNow(T0 + 80); await checkPayments(env);
   const settled = env.DB.one("SELECT status, txid FROM orders WHERE id = ?", order.id);
@@ -334,14 +337,26 @@ test("payments: an exchange's 0.01 PRL withdrawal fee taken from the amount stil
   assert.equal(env.DB.one("SELECT pro_src FROM groups WHERE gid = ?", gid).pro_src, "prl");
   assert.equal((await call(env, "GET", "/v1/me", undefined, headers)).body.pro, true);
 
-  // When another open order asks for exactly the paid amount, that one is paid.
-  const e2 = makeEnv({ PAY_ADDRESS: addr });
-  setNow(T0); chain(); price(e2);
-  const a = await (await createOrder(e2, gid, "ip", () => 3817)).json();
-  e2.DB.raw.prepare(`INSERT INTO orders (id, gid, usd, rate, sats, created_at, expires_at, start_height)
-    VALUES ('exact', ?, 5, 0.8, ?, ?, ?, 1000)`).run("b".repeat(64), a.sats - 1_000_000, T0, T0 + ORDER_TTL);
-  chain([pay(a.sats - 1_000_000, "c".repeat(64))]);
-  setNow(T0 + 60); await checkPayments(e2);
-  assert.equal(e2.DB.one("SELECT status FROM orders WHERE id = 'exact'").status, "paid");
-  assert.equal(e2.DB.one("SELECT status FROM orders WHERE id = ?", a.id).status, "pending");
+  // Several open orders in range: an exact amount wins, then the roundest shortfall; a tie settles nothing.
+  const other = (e, id, sats) => e.DB.raw.prepare(`INSERT INTO orders (id, gid, usd, rate, sats, created_at, expires_at, start_height)
+    VALUES (?, ?, 5, 0.8, ?, ?, ?, 1000)`).run(id, id.padEnd(64, "0"), sats, T0, T0 + ORDER_TTL);
+  for (const [shortBy, others, winner] of [
+    [1_000_000, [["exact", 0]], "exact"],
+    [2_100_000, [["near", 1_816_100]], "mine"], // 2026-11-19: 2.121288 paid; 2.142288 (Gate) vs 2.139449
+    [1_500_000, [["near", 2_816_100]], "mine"],
+    [1_000_000, [["tie", 2_000_000]], null],
+    [2_500_000, [["wide", 1_500_000], ["exact", 0]], "exact"],
+  ]) {
+    const e = makeEnv({ PAY_ADDRESS: addr });
+    setNow(T0); chain(); price(e);
+    const mine = await (await createOrder(e, gid, "ip", () => 3817)).json();
+    const paid = mine.sats - shortBy;
+    for (const [id, d] of others) other(e, id, paid + d);
+    chain([pay(paid, "c".repeat(64))]);
+    setNow(T0 + 60); await checkPayments(e);
+    const label = JSON.stringify([shortBy, others]);
+    const status = Object.fromEntries(e.DB.raw.prepare("SELECT id, status FROM orders").all().map((o) => [o.id === mine.id ? "mine" : o.id, o.status]));
+    assert.deepEqual(Object.keys(status).filter((id) => status[id] === "paid"), winner ? [winner] : [], label);
+    assert.equal(e.DB.one("SELECT order_id FROM payments").order_id, winner && (winner === "mine" ? mine.id : winner), label);
+  }
 });

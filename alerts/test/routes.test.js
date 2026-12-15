@@ -286,5 +286,5 @@ test("gpus: serves the shared GPU table the app bundles", async () => {
     assert.ok(g.name && g.th > 0 && g.watts > 0 && g.price > 0 && g.rentDefault >= 0, g.name);
   }
   assert.equal(new Set(res.body.gpus.map((g) => g.name)).size, 27);
-  assert.equal(res.body.gpus.find((g) => g.name === "RTX 5090").th, 400);
+  assert.equal(res.body.gpus.find((g) => g.name === "RTX 5090").th, 443);
 });

@@ -2,19 +2,23 @@ import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  parseTable,
-  parseNetwork,
-  averageDifficulty,
   buildOverview,
-  decodePoolHistory,
+  ownPoolRows,
+  listedBlocks,
+  prlscanPools,
+  prlscanFor,
+  prlscanMismatches,
+  f2poolStats,
+  kryptexNetwork,
+  LISTED_POOLS,
+  DELISTED_READ,
   payoutComparison,
-  chainPoolRows,
-  mpsDataURL,
   sharedSnapshot,
   perynPool, perynBlocks24h,
-  perynHistory,
   WORK,
 } from "../src/overview.js";
+import { hashTrend } from "../src/hashhistory.js";
+import { delistedRow } from "../src/pools.js";
 import { makeEnv, call, setNow, restoreNow, T0 } from "./helpers.js";
 import worker from "../src/index.js";
 const fixture = (n) =>
@@ -25,89 +29,92 @@ afterEach(() => {
   restoreNow();
   delete globalThis.caches;
 });
-const chain = () => JSON.parse(fixture("lordofpearls_public.json"));
+const KRYPTEX_ADDRESS = "prl1puv0gqv4x0wd0ylwz086y3sqrg4a6umza9r08aecehjrmdqq7mctsmqaqsh";
+/// Our node's blocks.json: a block every 200 s for two days up to T0 − 60, every other one Kryptex's.
+const nodeReply = (t = T0) => {
+  const blocks = [];
+  for (let k = 0; k < 864; k++) blocks.push([1000 - 863 + k, t - 60 - (863 - k) * 200, k % 2 ? 0 : 1]);
+  return { v: 1, ts: t - 30, tip: { height: 1000, time: t - 60 }, from: blocks[0][1], miners: [KRYPTEX_ADDRESS, "prl1pother"], blocks, stale: [] };
+};
 const near = (a, b) =>
   assert.ok(
     Math.abs(a - b) < Math.max(1e-8, Math.abs(b) * 1e-12),
     `${a} != ${b}`,
   );
-test("chain fallback: only attributed 24h pool blocks are joined; missing hashrate stays unknown", () => {
-  const rows = chainPoolRows({ leaderboard: { window: 24, window_unit: "hours", top: [
-    { blocks: 30, pool: { url: "https://prl.kryptex.network/", name: "Kryptex Pool" } },
-    { blocks: 4, pool: { url: "https://prl.kryptex.network/" } },
-    { blocks: 50, address: "unattributed" },
-    { blocks: 2, pool: { url: "javascript:alert(1)" } },
-  ] } });
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].name, "Kryptex");
-  assert.equal(rows[0].blocks, 34);
-  assert.equal(rows[0].hashrate, null);
-  assert.deepEqual(chainPoolRows({ leaderboard: { window: 168, top: [] } }), []);
+test("PearlHash is delisted (2026-11-17): not listed, but read and built for the delisted view", () => {
+  const rows = [{ name: "PearlHash", url: "https://pearlhash.xyz/", hashrate: 30, miners: 10, blocks: 70, fee: 1, scheme: "PROP" },
+    { name: "Kryptex", url: "https://prl.kryptex.network/", hashrate: 40, blocks: 30, fee: 3, scheme: "PPS+" }];
+  // overview() drops the row from every reply but the delisted view's (see "delisted view" below).
+  assert.deepEqual(buildOverview(rows, { hashrate: 1000, reward: 1, prlPerTHDay: .02 }).map((p) => [p.name, p.scheme, p.fee]),
+    [["Kryptex", "PPS+", 3], ["PearlHash", "PROP", 1]]);
+  // Not under its name, nor its domain: Pearlhash.io (2026-12-10) is another pool, listed under a name the released
+  // apps and pages don't read as PearlHash (they match the name without case, and pearlhash.xyz).
+  assert.ok(!LISTED_POOLS.some((p) => delistedRow(p) || /pearlhash\.xyz/i.test(p.url) || p.name.toLowerCase() === "pearlhash"));
+  assert.ok(LISTED_POOLS.some((p) => p.name === "Pearlhash.io" && p.url === "https://pearlhash.io/"));
+  assert.deepEqual(DELISTED_READ.map((p) => [p.name, p.url, p.scheme, p.fee]), [["PearlHash", "https://pearlhash.xyz/", "PROP", 1]]);
 });
-test("chain identity: a verified payout address names Jetski's blocks; other bare addresses stay unattributed", () => {
-  const pearlski = "prl1pgr2znrzz8nwu2lrw4phrzaqqa8ukt76qsqc29wxgcwgalanur7zsk8w070";
-  const rows = chainPoolRows({ leaderboard: { window: 24, window_unit: "hours", top: [
-    { blocks: 12, address: pearlski }, { blocks: 11, address: "prl1punknown" }, { blocks: 3, address: "__proto__" }] } });
-  assert.deepEqual(rows.map((r) => [r.name, r.url, r.blocks]), [["Jetski", "https://pearl.jetskipool.ai/", 12]]);
-  // The miningpoolstats row for the same pool gains the chain's lifetime count and last block.
-  const [pool] = buildOverview([], { hashrate: 1000, reward: 1, prlPerTHDay: .02 }, {
-    mps: { block_time_average: 180, data: [{ pool_id: "jetskipool.ai", url: "https://pearl.jetskipool.ai/", hashrate: 30, blocks_1000: 25, fee: 1, feetype: "PPLNS" }] },
-    chain: { leaderboard: { recent_blocks: [{ time: 1400, miner: pearlski }, { time: 1500, miner: "prl1punknown" }] },
-      lifetime: { top: [{ blocks: 1032, address: pearlski }, { blocks: 5000, address: "prl1punknown" }] } },
-  });
-  assert.equal(pool.name, "Jetski");
-  assert.equal(pool.lifetimeBlocks, 1032);
-  assert.equal(pool.lastBlockTime, 1400);
+test("own rows: every listed pool from its own reply — hashrate, miners, last block and the terms it states", () => {
+  setNow(T0);
+  const rows = Object.fromEntries(ownPoolRows({
+    kryptex: { hashrate: 4.11e19, miners: 34347 },
+    hero: { pool: { hashrate: 3964428679981700000, miners: 3704 } },
+    lucky: { stats: { pool: { hashrate: 8369851879927674000, miners: 4173, lastBlockFound: "1795007370821" } } },
+    fortune: { pool_stats: { rolling_stats: [{ hours: 0, hashrate: 0 }, { hours: 1, hashrate: 8959969002113317000 }] } },
+    peryn: perynLive(),
+    f2pool: fixture("f2pool_home_prl.html"),
+    jetski: { pool_hashrate: 1.05879533780992e18, connected_addresses: 52, payout_type: "PPLNS", pool_fee_percentage: 1.0, last_pool_block: { time: 1795005595 } },
+    sky: { data: { pool: { hashrate: "543314259045976637.00000000", miners: 138, lastBlockAt: "2026-11-17T18:48:26.266Z" } } },
+    skyConfig: { data: { payoutScheme: "PPS", feeBps: 100 } },
+    alpha: { feePercent: 1, payout_scheme: "PROP", pool: { hashrate: "390.35 PH/s", miners24h: 257, blocks24h: 1 },
+      recentBlocks: [{ time: 1795004140, is_solo: false }, { time: 1795009999, is_solo: true }] },
+    pearlhash: { hashrate: 13617280550548870000, hashrate_diff_5m: 49259.8, total_accounts: 29010, total_workers: 46805 },
+    pearlhashIO: pearlhashIOLive(),
+  }, T0).map((r) => [r.name, r]));
+  assert.deepEqual(Object.keys(rows), [...LISTED_POOLS, ...DELISTED_READ].map((p) => p.name));
+  const pick = (r) => [r.hashrate, r.miners, r.blocks, r.lastBlockTime, r.scheme, r.fee, r.feeFromPoolAPI, r.source];
+  assert.deepEqual(pick(rows.Kryptex), [4.11e19, 34347, null, null, "PPS+", 3, false, "pool"]);
+  // HeroMiners' rebuilt API: plain H/s.
+  assert.deepEqual(pick(rows.HeroMiners), [3964428679981700000, 3704, null, null, "PROP", 1, false, "pool"]);
+  assert.deepEqual(pick(rows["Lucky Pool"]), [8369851879927674000, 4173, null, 1795007370.821, "PROP", 1, false, "pool"]);
+  assert.equal(rows["Pearl Fortune"].hashrate, 8959969002113317000);
+  assert.equal(rows.Peryn.hashrate, perynPool(perynLive()).hashrate);
+  // F2Pool's home page (the next coin's 9.1 EH/s and its fee are not read); skypool's fee in basis points.
+  assert.deepEqual(pick(rows.F2Pool), [3456.47e15, null, null, null, "PPS", 1, true, "pool"]);
+  assert.deepEqual(pick(rows.Jetski), [1.05879533780992e18, 52, null, 1795005595, "PPLNS", 1, true, "pool"]);
+  assert.deepEqual(pick(rows["skypool.org"]), [543314259045976637, 138, null, Date.parse("2026-11-17T18:48:26.266Z") / 1000, "PPS", 1, true, "pool"]);
+  // AlphaPool's own terms say PROP (the explorer's table said PPLNS); its SOLO block is not its last.
+  assert.deepEqual(pick(rows.AlphaPool), [390.35e15, 257, 1, 1795004140, "PROP", 1, true, "pool"]);
+  assert.deepEqual(pick(rows["Pearlhash.io"]), [1958255189973239000, 822, 5, 1796895656, "PPLNS", 1, true, "pool"]);
+  // PearlHash's /api/stats (2026-11-20): its displayed hashrate; its totals are all-time, not miners.
+  assert.deepEqual(pick(rows.PearlHash), [13617280550548870000, null, null, null, "PROP", 1, false, "pool"]);
 });
-test("PearlHash is delisted (2026-11-17): no row from either directory, by its name or its domain", () => {
-  const mps = { block_time_average: 180, data: [
-    { pool_id: "pearlhash.xyz", url: "https://pearlhash.xyz/", hashrate: 30, blocks_1000: 25, fee: 0.5, feetype: "" },
-    { pool_id: "solo.pearlhash.xyz", url: "https://solo.pearlhash.xyz/", hashrate: 3, blocks_1000: 1, fee: 1, feetype: "SOLO" },
-    { pool_id: "kryptex.network", url: "https://prl.kryptex.network/", hashrate: 40, blocks_1000: 30, fee: 3, feetype: "PPS+" }] };
-  const table = [{ name: "PearlHash", url: "https://pearlhash.xyz/", hashrate: 30, miners: 10, blocks: 70, fee: 1, scheme: "PROP" }];
-  for (const rows of [[], table]) {
-    const pools = buildOverview(rows, { hashrate: 1000, reward: 1, prlPerTHDay: .02 }, { mps });
-    assert.deepEqual(pools.map((p) => p.name), ["Kryptex"], JSON.stringify(rows));
-  }
+test("own rows: a pool whose read failed keeps its row and terms, with nothing it would have read", () => {
+  const rows = ownPoolRows({}, T0), all = [...LISTED_POOLS, ...DELISTED_READ];
+  assert.equal(rows.length, all.length);
+  for (const [r, p] of rows.map((r, i) => [r, all[i]]))
+    assert.deepEqual([r.name, r.url, r.hashrate, r.miners, r.blocks, r.lastBlockTime, r.fee, r.scheme, r.feeFromPoolAPI],
+      [p.name, p.url, null, null, null, null, p.fee, p.scheme, false]);
+  // Terms that aren't terms are left at the listed ones.
+  const odd = Object.fromEntries(ownPoolRows({ skyConfig: { data: { payoutScheme: "PPS", feeBps: 50000 } }, sky: { data: { pool: { hashrate: "1" } } },
+    jetski: { pool_hashrate: 1, payout_type: 7, pool_fee_percentage: 1 }, alpha: { pool: { hashrate: "fast" }, feePercent: -1, payout_scheme: "PPLNS" } }, T0)
+    .map((r) => [r.name, [r.hashrate, r.scheme, r.fee, r.feeFromPoolAPI]]));
+  assert.deepEqual([odd["skypool.org"], odd.Jetski, odd.AlphaPool], [[1, "PPS", 1, false], [1, "PPLNS", 1, false], [null, "PROP", 1, false]]);
 });
-test("miningpoolstats: the data file's host comes from the page's preload link", () => {
-  // The page on 2026-10-25: the pool data on server.miningpoolstats.stream, the old host only in comments
-  // for the price and history files (data.miningpoolstats.stream answers 403).
-  const page = 'var last_time = "1792934212";var page = "pearl";' +
-    '<link rel="preload" href="https://server.miningpoolstats.stream/data/pearl.js?t=1792934212" as="fetch">' +
-    '<!-- <link rel="preload" href="https://data.miningpoolstats.stream/data/price/pearl.js?t=1792934212" as="fetch"> -->' +
-    '<!-- <link rel="preload" href="https://data.miningpoolstats.stream/data/history/pearl.js?t=1792934212" as="fetch"> -->';
-  assert.equal(mpsDataURL(page), "https://server.miningpoolstats.stream/data/pearl.js?t=1792934212");
-  // Another miningpoolstats host is followed; anything else is not, and without a link the current host is used.
-  assert.equal(mpsDataURL('var last_time = "5"; href="https://Data2.MiningPoolStats.stream/data/pearl.js?t=5"'),
-    "https://data2.miningpoolstats.stream/data/pearl.js?t=5");
-  assert.equal(mpsDataURL('var last_time = "5"; href="https://evil.example/x.miningpoolstats.stream/data/pearl.js?t=5"'),
-    "https://server.miningpoolstats.stream/data/pearl.js?t=5");
-  assert.equal(mpsDataURL('var last_time = "5"; href="https://miningpoolstats.stream.evil.example/data/pearl.js?t=5"'),
-    "https://server.miningpoolstats.stream/data/pearl.js?t=5");
-  assert.equal(mpsDataURL('var last_time = "5"'), "https://server.miningpoolstats.stream/data/pearl.js?t=5");
-  assert.equal(mpsDataURL("<html>no time</html>"), null);
-});
-
-test("chain identity: F2Pool's address, checked by its coinbase tag, names its blocks for its miningpoolstats row", () => {
-  const f2 = "prl1prsmhnjnphz4ll4v9lhg8nhr0tv3v7g8sl6qkuyqmnwkq7rhs9c2qqak0rr";
-  const rows = chainPoolRows({ leaderboard: { window: 24, window_unit: "hours", top: [{ blocks: 8, address: f2 }] } });
-  assert.deepEqual(rows.map((r) => [r.name, r.url, r.blocks]), [["F2Pool", "https://www.f2pool.com/", 8]]);
-  const [pool] = buildOverview([], { hashrate: 1000, reward: 1, prlPerTHDay: .02 }, {
-    mps: { block_time_average: 180, data: [{ pool_id: "f2pool.com", url: "https://www.f2pool.com/", hashrate: 30, blocks_1000: 25, fee: 1, feetype: "PPS" }] },
-    chain: { leaderboard: { recent_blocks: [{ time: 1400, miner: f2 }, { time: 1500, miner: "prl1punknown" }] },
-      lifetime: { top: [{ blocks: 228, address: f2 }, { blocks: 5000, address: "prl1punknown" }] } },
-  });
-  assert.equal(pool.name, "F2Pool");
-  assert.equal(pool.lifetimeBlocks, 228);
-  assert.equal(pool.lastBlockTime, 1400);
-});
-test("history: delta decoding preserves gaps without resetting the running value", () => {
-  const points = decodePoolHistory({ history_start: "1000", history_interval: 3600, history: [100, 10, -20, "x", 50, -5] });
-  assert.deepEqual(points.map((p) => p.hashrate), [100, 110, 90, null, 140, 135]);
-  assert.deepEqual(points.map((p) => p.ts), [1000, 4600, 8200, 11800, 15400, 19000]);
-  assert.deepEqual(decodePoolHistory({ history_start: 1000, history_interval: -1, history: [100] }), []);
-  assert.deepEqual(decodePoolHistory({ history: "unavailable" }), []);
+test("F2Pool: its home page's PRL row, not another coin's; a page without one reads as nothing", () => {
+  assert.deepEqual(f2poolStats(fixture("f2pool_home_prl.html")), { hashrate: 3456.47e15, scheme: "PPS", fee: 1 });
+  assert.deepEqual(f2poolStats('<tr class="row-common row-prl x"><td class="td-hashrate">12.5<span class="unit">EH/s</span></td>' +
+    'Payout</div><span class="code">PRL</span><span>PPLNS&nbsp;2.5%</span><tr class="row-common row-qtc"><span>PPS&nbsp;4%</span>'),
+    { hashrate: 12.5e18, scheme: "PPLNS", fee: 2.5 });
+  // The page in another language (live markup, 2026-11-18): the label before the payout is translated.
+  const localized = (label) => '<div class="row-common row-prl " data-code="prl"><td class="td-hashrate">4033.93 <span class="unit">PH/s</span></td>' +
+    `<div class="info-title">挖 PRL 按照 PPLNS 结算模式赠送 NOCK。</div><div class="info-title">${label}</div><div class="info-value"><div class="multi-payouts">` +
+    '<div class="sub"> <span class="code">PRL</span> <span>PPS&nbsp;1%</span> </div> <div class="sub"> <span class="code">NOCK</span> <span>PPLNS&nbsp;1%</span> </div>' +
+    '</div></div><div class="row-common row-qtc">';
+  for (const label of ["费率", "費率", "Выплата", "Comisión", "Payout"])
+    assert.deepEqual(f2poolStats(localized(label)), { hashrate: 4033.93e15, scheme: "PPS", fee: 1 }, label);
+  assert.deepEqual(f2poolStats('<tr class="row-common row-prl"><td>maintenance</td><tr class="row-common row-qtc"><td class="td-hashrate">9.1<span>EH/s</span></td>'),
+    { hashrate: null, scheme: null, fee: null });
+  for (const bad of [null, "", "<html>blocked</html>", '<tr class="row-common row-prlx">']) assert.equal(f2poolStats(bad), null, String(bad));
 });
 test("real cost: public tariffs and block luck are never presented as settlement measurements", () => {
   for (const scheme of ["PPS", "PPS+", "FPPS", "PPLNS", "PROP", "SOLO", null])
@@ -115,18 +122,37 @@ test("real cost: public tariffs and block luck are never presented as settlement
   assert.equal(payoutComparison("PPS", null, 100, 100, true, false).realFeePercent, null);
   assert.equal(payoutComparison("PPS", 2, 100, null, true, false).realFeePercent, null);
 });
-test("comparison: history joins domain aliases without overriding primary hashrate", () => {
-  const [pool] = buildOverview([{ name: "Kryptex", url: "https://prl.kryptex.network/", hashrate: 300, fee: 2, blocks: 25, scheme: "PPS+" }],
-    { hashrate: 1000, reward: 1, prlPerTHDay: .02 }, {
-      mps: { data: [{ url: "https://pool.kryptex.com/prl", hashrate: 900, history_start: 1000, history_interval: 3600, history: [200, 10], hashrate_average_7d: 205, lastblocktime: "1200" }] },
-      chain: { leaderboard: { recent_blocks: [{ time: 1400, pool: { url: "https://prl.kryptex.network/" } }, { time: 1500, pool: { url: "https://unrelated.example/" } }] },
-        lifetime: { top: [{ blocks: 50, pool: { url: "https://prl.kryptex.network/" } }, { blocks: 10, pool: { url: "https://prl.kryptex.network/" } }, { blocks: 100, pool: { url: "https://unrelated.example/" } }] } },
-    });
-  assert.equal(pool.hashrate, 300);
-  assert.deepEqual(pool.history.map((p) => p.hashrate), [200, 210]);
-  assert.equal(pool.averageHashrate7d, 205);
-  assert.equal(pool.lastBlockTime, 1400);
-  assert.equal(pool.lifetimeBlocks, 60);
+test("comparison: the chain's last block and lifetime count ride on the row; the pool's own last block counts too", () => {
+  const row = (changes) => buildOverview([{ name: "Kryptex", url: "https://prl.kryptex.network/", hashrate: 300, fee: 2, blocks: 25, scheme: "PPS+", ...changes }],
+    { hashrate: 1000, reward: 1, prlPerTHDay: .02 })[0];
+  assert.deepEqual([row({ lastBlockTime: 1450, chainLastBlock: 1400, lifetimeBlocks: 60 })].map((r) => [r.hashrate, r.lastBlockTime, r.lifetimeBlocks]), [[300, 1450, 60]]);
+  assert.equal(row({ lastBlockTime: null, chainLastBlock: 1400 }).lastBlockTime, 1400);
+  assert.deepEqual([row({}).lastBlockTime, row({}).lifetimeBlocks], [null, null]);
+  // The trend comes from our own hourly record, attached after the build.
+  assert.deepEqual([row({}).history, row({}).averageHashrate7d], [[], null]);
+});
+test("comparison: a hashrate above the whole network is no reading; HeroMiners then takes its own API (2026-11-18)", () => {
+  const net = { hashrate: 9.4e19, reward: 1, prlPerTHDay: .02 };
+  const [row] = buildOverview([{ name: "HeroMiners", url: "https://pearl.herominers.com/", fee: 1, blocks: 13, scheme: "PROP", hashrate: 1.77e28 }], net,
+    { hero: { pool: { hashrate: 3.9e18 } } });
+  assert.equal(row.hashrate, 3.9e18);
+  assert.equal(row.hashFromPoolAPI, true);
+  const [other] = buildOverview([{ name: "Jetski", url: "https://pearl.jetskipool.ai/", fee: 1, blocks: 1, scheme: "PPLNS", hashrate: 1e21 }], net);
+  assert.deepEqual([other.hashrate, other.share], [null, null]);
+});
+test("network without the explorer: Kryptex's own reply gives the network hashrate, block time and reward", () => {
+  setNow(T0);
+  const n = kryptexNetwork({ net_hashrate: 8.6e19, block_time: 194, block_reward: 2159 });
+  assert.deepEqual([n.source, n.hashrate, n.blockTime, n.reward, n.ts], ["kryptex", 8.6e19, 194, 2159, T0]);
+  near(n.difficulty, 8.6e19 * 194 / WORK);
+  near(n.prlPerTHDay, 2159 * 86400 * 1e12 / (8.6e19 * 194));
+  // With estimated_profit_day (live Kryptex API), derive exact difficulty & yield rather than stale block_time=194 (-12% error).
+  const live = kryptexNetwork({ net_hashrate: 116907242901405600000, block_time: 194, block_reward: 2094.6580179, estimated_profit_day: 9.416424236018661e-15 });
+  near(live.prlPerTHDay, 9.416424236018661e-3);
+  assert.ok(live.difficulty > 68e6 && live.difficulty < 69e6, String(live.difficulty));
+  assert.ok(live.blockTime > 160 && live.blockTime < 170, String(live.blockTime));
+  assert.equal(kryptexNetwork({ net_hashrate: 8.6e19, block_time: 194 }).prlPerTHDay, null);
+  for (const bad of [null, {}, { net_hashrate: 8.6e19 }, { block_time: 194 }, { net_hashrate: -1, block_time: 194 }]) assert.equal(kryptexNetwork(bad), null);
 });
 test("Fortune: two payout schemes share one hashrate and use the same daily work window", () => {
   const rows = buildOverview([{ name: "Pearl Fortune", url: "https://pearlfortune.org", hashrate: 3e15, blocks: 40, scheme: "PPS", fee: 5 }], null, {
@@ -141,64 +167,42 @@ test("Fortune: two payout schemes share one hashrate and use the same daily work
   assert.equal(rows[0].blocksSample, 25);
   assert.ok(rows[0].payouts.every((p) => p.mergeBonus === undefined));
 });
-const prlscanReply = (items, age = 60) => ({ updated_at: new Date((T0 - age) * 1000).toISOString(), items });
-test("prlscan: its 24h block count replaces the table's wherever it lists the pool", () => {
+test("chain: our node's 24h count by the pool's addresses replaces the pool's own; SOLO and unknown keep theirs", () => {
   setNow(T0);
-  const scan = prlscanReply([
-    { slug: "kryptex", website_url: "https://pool.kryptex.com/prl", blocks_24h: 203 },
-    { slug: "f2pool", website_url: "https://www.f2pool.com/#prl", blocks_24h: 15 },
-    { slug: "k1pool", website_url: "https://k1pool.com/pool/pearl", blocks_24h: 0 },
-    { slug: "pearlskipool", website_url: "https://pearl.jetskipool.ai/", blocks_24h: 6 },
-    { slug: "bad", website_url: "https://broken.example/", blocks_24h: -1 },
-    { slug: "twin-a", website_url: "https://a.twin.example/", blocks_24h: 4 },
-    { slug: "twin-b", website_url: "https://a.twin.example/b", blocks_24h: 5 },
-  ]);
   const table = [
-    { name: "Kryptex", url: "https://prl.kryptex.network/", hashrate: 4e19, fee: 3, blocks: 202, scheme: "PPS+" },
-    { name: "k1pool.com", url: "https://k1pool.com/pool/pearl", hashrate: 1e16, fee: 1, blocks: 1, scheme: "PPLNS" },
-    { name: "k1pool.com", url: "https://k1pool.com/pool/pearlsolo", hashrate: 1e16, fee: 1, blocks: 2, scheme: "SOLO" },
-    { name: "Unlisted", url: "https://unlisted.example/", hashrate: 1e17, fee: 1, blocks: 3, scheme: "PPLNS" },
-    { name: "Broken", url: "https://broken.example/", hashrate: 1e17, fee: 1, blocks: 7, scheme: "PPLNS" },
-    { name: "Twin", url: "https://a.twin.example/", hashrate: 1e17, fee: 1, blocks: 8, scheme: "PPLNS" },
+    { name: "Kryptex", url: "https://prl.kryptex.network/", hashrate: 4e19, fee: 3, blocks: 202, scheme: "PPS+", chainBlocks: 203 },
+    { name: "k1pool.com", url: "https://k1pool.com/pool/pearl", hashrate: 1e16, fee: 1, blocks: 1, scheme: "PPLNS", chainBlocks: 0 },
+    { name: "k1pool.com", url: "https://k1pool.com/pool/pearlsolo", hashrate: 1e16, fee: 1, blocks: 2, scheme: "SOLO", chainBlocks: 9 },
+    { name: "Unlisted", url: "https://unlisted.example/", hashrate: 1e17, fee: 1, blocks: 3, scheme: "PPLNS", chainBlocks: null },
+    { name: "Broken", url: "https://broken.example/", hashrate: 1e17, fee: 1, blocks: 7, scheme: "PPLNS", chainBlocks: -1 },
+    { name: "F2Pool", url: "https://www.f2pool.com/", hashrate: 2e18, fee: 1, blocks: null, scheme: "PPLNS", chainBlocks: 15 },
+    { name: "Jetski", url: "https://pearl.jetskipool.ai/", hashrate: 1e18, fee: 1, blocks: null, scheme: "PPLNS" },
   ];
-  const mps = { block_time_average: 200, data: [
-    { url: "https://www.f2pool.com", hashrate: 2e18, fee: 1, feetype: "PPLNS", blocks_1000: 25 },
-    { url: "https://pearl.jetskipool.ai", hashrate: 1e18, fee: 1, feetype: "PPLNS", blocks_1000: 15 },
-  ] };
   const network = { reward: 2000, hashrate: 8e19, prlPerTHDay: 0.02, ts: T0 };
-  const by = (rows) => Object.fromEntries(rows.map((r) => [r.name, [r.blocksPerDay, r.blocksSample, r.sampleDays, r.blocksSource ?? null, r.source]]));
-  const rows = buildOverview(table, network, { mps, prlscan: scan });
-  const days = 1000 * 200 / 86400;
+  const by = (rows) => Object.fromEntries(rows.map((r) => [r.name, [r.blocksPerDay, r.blocksSample, r.sampleDays, r.blocksSource ?? null]]));
+  const rows = buildOverview(table, network);
   assert.deepEqual(by(rows), {
-    // Another host, the same pool (Kryptex), and miningpoolstats' 1000-block rows take prlscan's 24h too.
-    Kryptex: [203, 203, 1, "prlscan", "lordofpearls"],
-    F2Pool: [15, 15, 1, "prlscan", "miningpoolstats"],
-    Jetski: [6, 6, 1, "prlscan", "miningpoolstats"],
-    "k1pool.com": [0, 0, 1, "prlscan", "lordofpearls"],
+    Kryptex: [203, 203, 1, "chain"],
+    "k1pool.com": [0, 0, 1, "chain"],
     // A SOLO row's blocks pay its miners, not the pool's address.
-    "k1pool.com SOLO": [2, 2, 1, null, "lordofpearls"],
-    // Not listed, a count that isn't one, two entries on one host: the table's own.
-    Unlisted: [3, 3, 1, null, "lordofpearls"],
-    Broken: [7, 7, 1, null, "lordofpearls"],
-    Twin: [8, 8, 1, null, "lordofpearls"],
+    "k1pool.com SOLO": [2, 2, 1, null],
+    // No count, or one that isn't one: the pool's own, or none.
+    Unlisted: [3, 3, 1, null],
+    Broken: [7, 7, 1, null],
+    F2Pool: [15, 15, 1, "chain"],
+    Jetski: [null, null, 1, null],
   });
   // The 24h yield follows the count it shows.
-  const f2 = rows.find((r) => r.name === "F2Pool");
-  near(f2.earningsPerPH, 15 * 2000 / (2e18 / 1e15));
-  // No reply, a stale one or one from the future: every row keeps the table's count.
-  for (const bad of [null, {}, prlscanReply(scan.items, 1801), prlscanReply(scan.items, -301), { ...scan, items: null }, { ...scan, updated_at: "soon" }]) {
-    const r = by(buildOverview(table, network, { mps, prlscan: bad }));
-    assert.deepEqual([r.Kryptex, r.F2Pool], [[202, 202, 1, null, "lordofpearls"], [25 / days, 25, days, null, "miningpoolstats"]], JSON.stringify(bad));
-  }
+  near(rows.find((r) => r.name === "F2Pool").earningsPerPH, 15 * 2000 / (2e18 / 1e15));
 });
-test("prlscan: Pearl Fortune shows prlscan's count while its yield stays its own day's coins", () => {
+test("chain: Pearl Fortune shows our node's count while its yield stays its own day's coins", () => {
   setNow(T0);
   const fortune = { pool_stats: { pool_fee_rate: .02, rolling_stats: [{ hours: 1, hashrate: 2e15 }, { hours: 24, hashrate: 1e15, total_coins: 80, expected_coins: 100, block_count: 25 }] } };
   const table = [{ name: "Pearl Fortune", url: "https://pearlfortune.org", hashrate: 3e15, blocks: 40, scheme: "PPS", fee: 5 }];
   const [own] = buildOverview(table, null, { fortune });
-  const [scanned] = buildOverview(table, null, { fortune, prlscan: prlscanReply([{ website_url: "https://pearlfortune.org", blocks_24h: 41 }]) });
+  const [scanned] = buildOverview([{ ...table[0], chainBlocks: 41 }], null, { fortune });
   assert.deepEqual([own.blocksPerDay, own.blocksSample, "blocksSource" in own], [25, 25, false]);
-  assert.deepEqual([scanned.blocksPerDay, scanned.blocksSample, scanned.sampleDays, scanned.blocksSource], [41, 41, 1, "prlscan"]);
+  assert.deepEqual([scanned.blocksPerDay, scanned.blocksSample, scanned.sampleDays, scanned.blocksSource], [41, 41, 1, "chain"]);
   assert.deepEqual(scanned.payouts.map((p) => [p.scheme, p.grossPerPH]), own.payouts.map((p) => [p.scheme, p.grossPerPH]));
 });
 test("Fortune: the PPS fee comes from its fee-rate API; nonsense keeps the fallback", () => {
@@ -212,73 +216,15 @@ test("Fortune: the PPS fee comes from its fee-rate API; nonsense keeps the fallb
     assert.deepEqual(ppsFee(bad), [["PPS", 4], ["PPLNS", 2]], JSON.stringify(bad));
 });
 test("F2Pool: its NOCK merge-mining bonus rides on its payout as a label, yield and fee untouched", () => {
-  const rows = buildOverview([], { reward: 2000, hashrate: 1e19, prlPerTHDay: 0.02, ts: 1 }, {
-    mps: { block_time_average: 200, data: [
-      { url: "https://www.f2pool.com", hashrate: 2e18, fee: 1, feetype: "PPS%1", blocks_1000: 20 },
-      { url: "https://solo.f2pool.com", hashrate: 1e17, fee: 1, feetype: "SOLO", blocks_1000: 1 },
-      { url: "https://another.test", hashrate: 1e16, blocks_1000: 30, fee: 0 },
-    ] },
-  });
+  const rows = buildOverview([
+    { name: "F2Pool", url: "https://www.f2pool.com/", hashrate: 2e18, fee: 1, scheme: "PPS", blocks: 20 },
+    { name: "F2Pool", url: "https://solo.f2pool.com/", hashrate: 1e17, fee: 1, scheme: "SOLO", blocks: 1 },
+    { name: "another.test", url: "https://another.test/", hashrate: 1e16, blocks: 30, fee: 0 },
+  ], { reward: 2000, hashrate: 1e19, prlPerTHDay: 0.02, ts: 1 });
   const f2 = rows.find((r) => r.name === "F2Pool");
   assert.deepEqual(f2.payouts.map((p) => [p.scheme, p.fee, p.mergeBonus]), [["PPS", 1, { coin: "NOCK", minPercent: 1, maxPercent: 2 }]]);
   assert.equal(f2.payouts[0].grossPerPH, 20);
   assert.ok(rows.filter((r) => r !== f2).every((r) => r.payouts.every((p) => p.mergeBonus === undefined)), JSON.stringify(rows.map((r) => [r.name, r.solo])));
-});
-test("overview: recorded pool HTML locates columns by header, preserves missing and genuine zeros", () => {
-  const rows = parseTable(fixture("lordofpearls_pools.html"));
-  assert.ok(rows.length >= 5);
-  assert.ok(rows.some((r) => r.hashrate > 1e15));
-  const h =
-    '<table class="section-table"><tr><th>Banner</th><th>Fee</th><th>Hashrate</th><th>Pool</th><th>Min payout</th><th>Payout</th><th>24H Blocks</th><th>Miners</th></tr><tr><td>Ad</td><td>0%</td><td>0 H/s</td><td><a href="https://akoyapool.com">Akoya</a></td><td>1 PRL</td><td>PPLNS</td><td>0</td><td>0</td></tr><tr><td></td><td>—</td><td>— 34s ago</td><td><a href="javascript:alert(1)">Unavailable</a></td><td>1</td><td>—</td><td>—</td><td>—</td></tr></table>';
-  const [zero, unknown] = parseTable(h);
-  assert.equal(zero.hashrate, 0);
-  assert.equal(zero.fee, 0);
-  assert.equal(zero.miners, 0);
-  assert.equal(zero.scheme, "PPLNS");
-  assert.equal(unknown.hashrate, null);
-  assert.equal(unknown.miners, null);
-  assert.equal(unknown.blocks, null);
-  assert.equal(unknown.url, "");
-  assert.deepEqual(parseTable("<table>changed</table>"), []);
-});
-test("network: 24h hashrate and per TH output share the Swift chain identity", () => {
-  const o = chain(),
-    n = parseNetwork(o);
-  const bt = (o.leaderboard.window * 3600) / o.leaderboard.total_blocks;
-  near(n.blockTime, bt);
-  near(n.hashrate, (o.network.difficulty * WORK) / bt);
-  near(n.prlPerTHDay, (n.reward * 86400) / ((n.hashrate * n.blockTime) / 1e12));
-  const rows = buildOverview(
-    [
-      {
-        name: "AlphaPool",
-        url: "https://pearl.alphapool.tech/",
-        hashrate: n.hashrate / 10,
-        blocks: 30,
-        fee: 1,
-        scheme: "PPLNS",
-      },
-    ],
-    n,
-  );
-  near(rows[0].share, 0.1);
-  assert.equal(rows[0].trustworthy, true);
-  assert.equal(parseNetwork({}), null);
-});
-test("difficulty: interpolate sparse sample at trailing edge rather than averaging interior values", () => {
-  const t = 10 * 86400,
-    o = {
-      ts: t,
-      network: { difficulty: 30 },
-      lifetime: {
-        hashrate_series: [
-          { t: t - 2 * 86400, diff: 10 },
-          { t: t, diff: 30 },
-        ],
-      },
-    };
-  near(averageDifficulty(o, 1), 25);
-  assert.equal(averageDifficulty({ ...o, lifetime: {} }, 1), null);
 });
 test("comparison: HeroMiners bit shift, Kryptex authoritative PPS fee, low samples and SOLO excluded", () => {
   const network = { hashrate: 10e18, reward: 2000, prlPerTHDay: 0.02 };
@@ -310,6 +256,11 @@ test("comparison: HeroMiners bit shift, Kryptex authoritative PPS fee, low sampl
   assert.equal(k.trustworthy, false);
   assert.equal(k.feeFromPoolAPI, true);
   near(rows.find((r) => r.name === "HeroMiners").hashrate, 803000000 * 2 ** 32);
+  // Since its 2026-11-18 rebuild HeroMiners reports plain H/s and no realHashrate.
+  const rebuilt = buildOverview([{ ...base("HeroMiners", "https://pearl.herominers.com"), hashrate: null }], network,
+    { hero: { pool: { hashrate: 3964428679981700000 } } })[0];
+  near(rebuilt.hashrate, 3964428679981700000);
+  assert.equal(rebuilt.hashFromPoolAPI, true);
   assert.equal(rows.find((r) => r.solo).trustworthy, false);
   const small = buildOverview(
     [{ ...base("Tiny", "https://tiny.test"), blocks: 2 }],
@@ -357,6 +308,47 @@ test("comparison: Lucky Pool takes its payout and fee from its own config; SOLO 
   assert.deepEqual([solo.scheme, solo.fee], ["SOLO", 2]);
   // HeroMiners' config is not read for Lucky Pool, nor Lucky Pool's for HeroMiners.
   assert.equal(buildOverview([lucky()], network, { hero: { config: { rewardScheme: "prop", fee: 0 }, pool: {} } })[0].scheme, "PPLNS");
+});
+// pearlhash.io/api/v1/pearl/pool on 2026-12-10, as it answered.
+const pearlhashIOLive = (o = {}) => ({ coin: "pearl", name: "Pearl", ticker: "PEARL", algorithm: "pearlhash",
+  hashrate: { avg_5m: 1958255189973239000, avg_30m: 1880035170445192400, avg_3h: 1793906329571524900, avg_24h: 1145800500446041500 },
+  accounts: 822, workers_online: 2802, reward: { methods: ["pps", "pplns"], pplns_fee: 1, pps_fee: 1 }, min_payout: "1.00000000",
+  network: { difficulty: 8652889392.775032, block_reward: "2105.25183238", read_at: 1796916481 }, last_block_at: 1796895656,
+  round: { effort: 1.8915307543011297 },
+  blocks: { "24h": { waiting: 1, confirmed: 4, orphaned: 0, confirmed_reward: "8427.39405955", effort: 0.7106919566948374 },
+    "7d": { waiting: 1, confirmed: 12, orphaned: 0, confirmed_reward: "25305.18745345", effort: 0.7985335396250316 },
+    "30d": { waiting: 1, confirmed: 12, orphaned: 0, confirmed_reward: "25305.18745345", effort: 0.7985335396250316 } },
+  as_of: 1796916523, ...o });
+test("Pearlhash.io: its 5-minute hashrate, miners, last block and day's blocks; PPLNS the row's scheme with PPS beside it", () => {
+  const row = (o) => ownPoolRows({ pearlhashIO: o }, T0).find((r) => r.name === "Pearlhash.io");
+  const pick = (r) => [r.url, r.hashrate, r.miners, r.blocks, r.lastBlockTime, r.scheme, r.fee, r.ppsFee, r.feeFromPoolAPI];
+  assert.deepEqual(pick(row(pearlhashIOLive())), ["https://pearlhash.io/", 1958255189973239000, 822, 5, 1796895656, "PPLNS", 1, 1, true]);
+  // Its own fees, each for the scheme it names; one scheme only is that scheme alone.
+  assert.deepEqual(pick(row(pearlhashIOLive({ reward: { methods: ["pps", "pplns"], pps_fee: 2, pplns_fee: 0.5 } }))).slice(5), ["PPLNS", 0.5, 2, true]);
+  assert.deepEqual(pick(row(pearlhashIOLive({ reward: { methods: ["pps"], pps_fee: 1.5, pplns_fee: 1 } }))).slice(5), ["PPS", 1.5, null, true]);
+  assert.deepEqual(pick(row(pearlhashIOLive({ reward: { methods: ["PPLNS"], pps_fee: 1, pplns_fee: 1 } }))).slice(5), ["PPLNS", 1, null, true]);
+  // Terms that aren't terms, or no reply: the listed ones (PPLNS 1% with PPS 1% beside it).
+  for (const o of [pearlhashIOLive({ reward: { methods: ["pps", "pplns"], pps_fee: 101, pplns_fee: -1 } }), pearlhashIOLive({ reward: null }), undefined])
+    assert.deepEqual(pick(row(o)).slice(5), ["PPLNS", 1, 1, false]);
+  assert.deepEqual(pick(row(pearlhashIOLive({ hashrate: { avg_5m: 0 }, accounts: -1, last_block_at: null, blocks: {} }))).slice(1, 5), [null, null, null, null]);
+  // Its payouts: PPS at theory first, then PPLNS by its blocks, as Peryn's.
+  const network = { hashrate: 96e18, reward: 2105, prlPerTHDay: 0.02, difficulty24h: 8.65e9 / 128 };
+  const built = buildOverview(ownPoolRows({ pearlhashIO: pearlhashIOLive() }, T0).filter((r) => r.name === "Pearlhash.io"), network)[0];
+  const theory = 2105 * 86400 * 1e15 / (network.difficulty24h * WORK);
+  assert.deepEqual([built.name, built.scheme, built.fee, built.pps, built.blocksPerDay],
+    ["Pearlhash.io", "PPLNS", 1, false, 5]);
+  assert.deepEqual(built.payouts.map((p) => [p.scheme, p.fee, p.estimated, p.solo]), [["PPS", 1, true, false], ["PPLNS", 1, true, false]]);
+  near(built.payouts[0].grossPerPH, theory);
+  // The day's blocks over the day's hashrate (it was still climbing), not over the last five minutes'.
+  near(built.payouts[1].grossPerPH, 5 * 2105 / (1145800500446041500 / 1e15));
+  near(built.yieldRatio, built.payouts[1].grossPerPH / theory);
+  const noDay = buildOverview(ownPoolRows({ pearlhashIO: pearlhashIOLive({ hashrate: { avg_5m: 2e18 } }) }, T0)
+    .filter((r) => r.name === "Pearlhash.io"), network)[0];
+  near(noDay.payouts[1].grossPerPH, 5 * 2105 / 2000);
+  // A PPS row has no second PPS; a pool's own PPS fee beside PPLNS only rides with a shared scheme.
+  const pps = buildOverview([{ name: "x", url: "https://x.example/", hashrate: 1e18, blocks: 1, fee: 1, scheme: "PPS", ppsFee: 1 }], network)[0];
+  assert.deepEqual(pps.payouts.map((p) => p.scheme), ["PPS"]);
+  assert.ok(!delistedRow(built));
 });
 // app.peryn.ai/api/pool/live on 2026-11-02, trimmed: no block found yet.
 const perynLive = (pool = {}, blocks = {}) => ({
@@ -425,6 +417,8 @@ test("Peryn: its listed blocks count by foundAt over 24h, orphaned and rejected 
   assert.equal(perynPool(perynLive({}, { recent: undefined })).blocks, 0);
   assert.equal(perynPool(perynLive({}, { found: 4, recent: undefined })).blocks, null);
   assert.equal(perynPool(perynLive({}, { found: 1, byStatus: { orphaned: 2 } })).lifetimeBlocks, null);
+  // Live Peryn sets `found = submitted + pending + mature` (already excluding orphans): never double-subtract orphans.
+  assert.equal(perynPool(perynLive({}, { found: 869, byStatus: { submitted: 0, pending: 4, mature: 865, orphaned: 20, rejected: 0 } })).lifetimeBlocks, 869);
 });
 test("Peryn: terms it doesn't state are left out; a reply without a hashrate adds no row", () => {
   setNow(T0);
@@ -472,146 +466,66 @@ test("Peryn: Founding Miner fees ride on its payouts — open with the closing d
   const pplns = buildOverview([], network, { peryn: perynLive({ fpps: null }), perynLaunch: { launch: { foundingRegistration: "open" } } })[0];
   assert.deepEqual(pplns.payouts.map((p) => [p.scheme, p.founding]), [["PPLNS", { fee: 0, afterFP8Months: 6, closes: "2026-11-08" }]]);
 });
-test("Peryn: a pool table or miningpoolstats listing of it is not doubled", () => {
+test("Peryn: its row is not doubled; its own API gives its hashrate and terms", () => {
   setNow(T0);
   const network = { hashrate: 82e18, reward: 2200, prlPerTHDay: 0.02 };
-  // Once the explorer's table lists it, that row keeps its 24h chain blocks and takes Peryn's own terms.
+  // Its listed row keeps its 24h blocks and takes Peryn's own hashrate and terms.
   const listed = buildOverview([{ name: "Peryn", url: "https://peryn.ai", hashrate: 5e16, blocks: 1, fee: 0, scheme: "PROP", miners: 40 }],
     network, { peryn: perynLive() });
   assert.equal(listed.length, 1);
   assert.deepEqual([listed[0].hashrate, listed[0].blocksPerDay, listed[0].miners, listed[0].source, listed[0].hashFromPoolAPI],
-    [5e16, 1, 40, "lordofpearls", false]);
+    [perynPool(perynLive()).hashrate, 1, 40, "pool", true]);
   assert.deepEqual(listed[0].payouts.map((p) => [p.scheme, p.fee]), [["PPS+", 1], ["PPLNS", 1]]);
-  // miningpoolstats under any of its hosts is the same pool.
-  const mps = buildOverview([], network, { peryn: perynLive(), mps: { block_time_average: 300, data: [
-    { pool_id: "peryn.ai", url: "https://pool.peryn.ai/", hashrate: 4e16, blocks_1000: 0, fee: 1, feetype: "PPLNS" }] } });
-  assert.deepEqual(mps.map((r) => [r.name, r.source]), [["Peryn", "pool"]]);
+  // Under any of its hosts it is the same pool.
+  const other = buildOverview([{ name: "Peryn", url: "https://pool.peryn.ai/", hashrate: 4e16, blocks: 0, fee: 1, scheme: "PPLNS" }],
+    network, { peryn: perynLive() });
+  assert.deepEqual(other.map((r) => [r.name, r.source]), [["Peryn", "pool"]]);
   // Without its own API, nothing is made up.
   assert.deepEqual(buildOverview([], network, {}), []);
 });
-test("Peryn: its own daily and hourly hashrate give the 7-day trend and average miningpoolstats would", () => {
-  // app.peryn.ai/api/pool/live on 2026-11-09 at 10:55 UTC, trimmed: days from 10-27 (today so far), the last 25 hours.
-  const t = Date.parse("2026-11-09T12:00:00Z") / 1000;
-  setNow(t);
-  const day = (d, e) => ({ day: `2026-${d}`, hashrate: e * 1e18, miners: 1, blocks: 0 });
-  const history = [day("10-31", 0.02), day("11-01", 0.04), day("11-02", 0.07), day("11-03", 0.17), day("11-04", 0.52),
-    day("11-05", 0.84), day("11-06", 1.21), day("11-07", 1.87), day("11-08", 2.56), day("11-09", 3.05)];
-  const hourly = Array.from({ length: 25 }, (_, i) =>
-    ({ hour: new Date((t - (25 - i) * 3600) * 1000).toISOString().replace(".000", ""), hashrate: (2.4 + i * 0.05) * 1e18, miners: 1, blocks: 0 }));
-  const o = { ...perynLive(), history: [...history].reverse(), hourly };
-  const h = perynHistory(o, t);
-  // Half of today has passed: today ½, six full days, half of the eighth day back.
-  near(h.averageHashrate7d, (3.05 * 0.5 + 2.56 + 1.87 + 1.21 + 0.84 + 0.52 + 0.17 + 0.07 * 0.5) / 7 * 1e18);
-  // Days at noon until the hours begin (11-08 11:00), then the hours at half past; only the last 7 days.
-  assert.deepEqual(h.history.slice(0, 6).map((p) => [new Date(p.ts * 1000).toISOString().slice(0, 13), p.hashrate / 1e18]),
-    [["2026-11-02T12", 0.07], ["2026-11-03T12", 0.17], ["2026-11-04T12", 0.52], ["2026-11-05T12", 0.84], ["2026-11-06T12", 1.21], ["2026-11-07T12", 1.87]]);
-  assert.equal(h.history.length, 6 + 25);
-  assert.equal(h.history.at(-1).ts, t - 3600 + 1800);
-  assert.ok(h.history.every((p, i) => i === 0 || p.ts > h.history[i - 1].ts));
-  // Its row carries them; a miningpoolstats listing of it would take over.
-  const [row] = buildOverview([], { hashrate: 82e18, reward: 2200, prlPerTHDay: 0.02 }, { peryn: o });
-  assert.deepEqual([row.history, row.averageHashrate7d], [h.history, h.averageHashrate7d]);
-  // A pool two days old averages what it has; no days, no hours, or junk: nothing.
-  near(perynHistory({ history: [day("11-08", 2), day("11-09", 4)] }, t).averageHashrate7d, (2 + 4 * 0.5) / 1.5 * 1e18);
-  assert.equal(perynHistory({ history: [day("11-09", 4)] }, t).averageHashrate7d, null);
-  for (const bad of [null, {}, { history: "x", hourly: [{ hour: "x", hashrate: 1 }, { hour: "2026-11-09T11:00:00Z", hashrate: -1 }] }])
-    assert.deepEqual(perynHistory(bad, t), { history: [], averageHashrate7d: null });
-  // A history that stopped over a day ago has no average; its old days still draw.
-  assert.deepEqual(perynHistory({ history: [day("11-01", 1), day("11-02", 1)] }, t),
-    { history: [{ ts: Date.parse("2026-11-02T12:00:00Z") / 1000, hashrate: 1e18 }, { ts: Date.parse("2026-11-01T12:00:00Z") / 1000, hashrate: 1e18 }].reverse(), averageHashrate7d: null });
-  assert.deepEqual(buildOverview([], { hashrate: 82e18, reward: 2200 }, { peryn: perynLive() })[0].history, []);
-  assert.equal(buildOverview([], { hashrate: 82e18, reward: 2200 }, { peryn: perynLive() })[0].averageHashrate7d, null);
-});
-test("comparison: unlisted and SOLO pools merged without duplicates or mixed-window winners", () => {
-  const rows = buildOverview(
-    [
-      {
-        name: "AlphaPool",
-        url: "https://pearl.alphapool.tech/",
-        hashrate: 1e18,
-        fee: 1,
-        blocks: 20,
-        scheme: "PPLNS",
-      },
-    ],
-    { hashrate: 10e18, reward: 2000, prlPerTHDay: 0.02 },
-    {
-      mps: {
-        block_time_average: 200,
-        data: [
-          { url: "https://pearl.alphapool.tech", hashrate: 1e18 },
-          {
-            url: "https://www.f2pool.com",
-            hashrate: 2e18,
-            feetype: "PPS%1",
-            blocks_1000: 40,
-            fee: 1,
-          },
-          {
-            url: "https://solo-prl.2miners.com",
-            hashrate: 1e16,
-            feetype: "SOLO%1",
-            blocks_1000: 30,
-            fee: 1,
-          },
-          {
-            url: "https://another.test",
-            hashrate: 1e16,
-            blocks_1000: 30,
-            fee: 0,
-          },
-        ],
-      },
-    },
-  );
-  assert.equal(rows.filter((r) => r.name === "AlphaPool").length, 1);
-  assert.equal(rows.length, 4);
-  assert.equal(rows.find((r) => r.name === "F2Pool").pps, true);
-  assert.equal(rows.find((r) => r.name === "F2Pool").earningsPerPH, 20);
-  assert.equal(rows.find((r) => r.name === "another.test").trustworthy, false);
-});
+// F2Pool's home page as it lists PRL (trimmed): the row, the next coin's row.
+const f2poolHome = (ph = "3456.47") => `<tr class="row-common row-prl  " data-code="prl"><td class="td-hashrate">\n${ph}<span\nclass="unit unit-right">PH/s</span></td>` +
+  '<div class="info-title">Payout</div><div class="info-value"><div class="multi-payouts"><div class="sub"><span class="code">PRL</span>' +
+  '<span>PPS&nbsp;1%</span></div><div class="sub"><span class="code">NOCK</span><span>PPLNS&nbsp;1%</span></div></div></div>' +
+  '<tr class="row-common row-qtc " data-code="qtc"><td class="td-hashrate">9.1<span class="unit">EH/s</span></td><span>PPS&nbsp;4%</span>';
+const POOL_REPLIES = {
+  "https://pool.kryptex.com/prl/api/v1/pool/stats": { hashrate: 4e19, miners: 34000, fee: 0.02, fee_type: "PPS+", net_hashrate: 9e19, block_time: 200, block_reward: 2000 },
+  "https://pearl.herominers.com/api/stats": { pool: { hashrate: 3.9e18, miners: 3700 }, config: { rewardScheme: "prop", fee: 1 } },
+  "https://pearl.luckypool.io/api/stats": { config: { paymentMode: "prop", fee: 1 }, stats: { pool: { hashrate: 8e18, miners: 4100, lastBlockFound: "1790000000000" } }, pool: { blocks: [] } },
+  "https://pearlfortune.org/api/v1/stats/pool-fee-rate": { data: { chain: "pearl", pool_fee_rate: 0.02, pps_fee_rate: 0.035 } },
+  "https://pearlfortune.org/api/v1/summary": { data: { pool_stats: { pool_fee_rate: 0.02, rolling_stats: [{ hours: 1, hashrate: 9e18 },
+    { hours: 24, hashrate: 8.5e18, total_coins: 85000, expected_coins: 90000, block_count: 40 }] } } },
+  "https://peryn.ai/api/live": { launch: { mining: "live", foundingRegistration: "open" } },
+  "https://pearl.jetskipool.ai/api/stats": { pool_hashrate: 1.1e18, connected_addresses: 52, payout_type: "PPLNS", pool_fee_percentage: 1, last_pool_block: { time: 1790000100 }, recent_blocks_found: [] },
+  "https://api.main.skypool.xyz/v1/prl/overview": { data: { pool: { hashrate: "543314259045976637.00000000", miners: 138, lastBlockAt: "2026-11-17T18:48:26.266Z" } } },
+  "https://api.main.skypool.xyz/v1/prl/config": { data: { payoutScheme: "PPS", feeBps: 100 } },
+  "https://pearl.alphapool.tech/api/stats": { feePercent: 1, payout_scheme: "PROP", pool: { hashrate: "390.35 PH/s", miners24h: 257, blocks24h: 1 }, recentBlocks: [{ time: 1790000200, is_solo: false }] },
+  "https://pearlhash.xyz/api/stats": { hashrate: 1.36e19, hashrate_diff_5m: 49259.8, total_accounts: 29010, total_workers: 46805 },
+  "https://pearlhash.io/api/v1/pearl/pool": pearlhashIOLive(),
+  "https://pearlhash.io/api/v1/pearl/blocks?limit=100": { blocks: [], next: null },
+};
 const mock = (env, { fail = false, fallback = false } = {}) => {
   const urls = [];
-  globalThis.fetch = async (url) => {
+  urls.headers = {};
+  globalThis.fetch = async (url, init) => {
     url = String(url);
     urls.push(url);
-    if (fail || (fallback && url.includes("lordofpearls")))
+    urls.headers[url] = init?.headers;
+    if (fail || (fallback && url.includes("node.pearlhub.net")))
       return new Response("down", { status: 503 });
-    if (url.includes("/api/public")) return Response.json(chain());
-    if (url.includes("lordofpearls"))
-      return new Response(fixture("lordofpearls_pools.html"));
-    if (url.includes("miningpoolstats.stream/data/pearl.js"))
-      return Response.json({
-        time: T0,
-        nethash_estimat: 1e19,
-        poolshash: 8e18,
-        block_time_average: 200,
-        supply: { emission24: -1 },
-        data: [
-          {
-            url: "https://www.f2pool.com",
-            hashrate: 2e18,
-            fee: 1,
-            feetype: "PPS%1",
-            blocks_1000: 20,
-          },
-        ],
-      });
-    if (url.includes("miningpoolstats"))
-      return new Response('var last_time = "1790000000"');
-    if (url.includes("kryptex"))
-      return Response.json({ fee: 0.02, fee_type: "PPS+", block_reward: 2000 });
-    if (url === "https://pearl.luckypool.io/api/stats")
-      return Response.json({ config: { paymentMode: "prop", fee: 1 }, pool: { blocks: [] } });
-    if (url === "https://pearlfortune.org/api/v1/stats/pool-fee-rate")
-      return Response.json({ data: { chain: "pearl", pool_fee_rate: 0.02, pps_fee_rate: 0.035 } });
+    if (url === "https://node.pearlhub.net/chain/blocks.json") return Response.json(nodeReply());
+    if (url === "https://node.pearlhub.net/api/v2/block/1000") return Response.json({ height: 1000, difficulty: "62000000", txs: [{ value: "215900000000" }] });
+    if (url === "https://www.f2pool.com/") return new Response(f2poolHome());
+    if (Object.hasOwn(POOL_REPLIES, url)) return Response.json(POOL_REPLIES[url]);
     if (url === "https://app.peryn.ai/api/pool/live") return Response.json(perynLive());
-    if (url === "https://peryn.ai/api/live") return Response.json({ launch: { mining: "live", foundingRegistration: "open" } });
-    if (url === "https://api.prlscan.com/v1/pools") return Response.json(prlscanReply([{ website_url: "https://pool.kryptex.com/prl", blocks_24h: 203 }]));
-    return Response.json({ pool: { realHashrate: 3e18 } });
+    if (url === "https://api.prlscan.com/v1/pools") return Response.json(prlscanReply([
+      { website_url: "https://pool.kryptex.com/prl", address: KRYPTEX_ADDRESS, blocks_24h: 216, last_block_at: new Date((T0 - 60) * 1000).toISOString() },
+      { website_url: "https://www.f2pool.com/#prl", address: "prl1pf2", blocks_24h: 20 }]));
+    return Response.json({});
   };
   return urls;
 };
+const prlscanReply = (items, age = 60) => ({ updated_at: new Date((T0 - age) * 1000).toISOString(), items });
 test("overview API: public no-store, capped budgets, full comparison and no personal identity", async () => {
   setNow(T0);
   const env = makeEnv(),
@@ -619,18 +533,42 @@ test("overview API: public no-store, capped budgets, full comparison and no pers
   const r = await call(env, "GET", "/v1/pools");
   assert.equal(r.status, 200);
   assert.equal(r.headers.get("cache-control"), "no-store");
-  assert.ok(r.body.rows.length >= 5);
-  // Twelve reads for the table (Pearl Fortune's summary and its fee rate, Lucky Pool's config, Peryn's pool and its
-  // launch state, prlscan's block counts), then the newest blocks of each pool whose luck is taken out of Real Cost and our node's block
-  // list (orphans). The explorer's orphans and HeroMiners' and Lucky Pool's blocks come from the table's own
-  // reads, not a second fetch.
-  assert.equal(urls.length, 14);
-  assert.ok(urls.slice(0, 12).includes("https://pearlfortune.org/api/v1/stats/pool-fee-rate"));
-  assert.ok(urls.slice(0, 12).includes("https://app.peryn.ai/api/pool/live"));
-  assert.ok(urls.slice(0, 12).includes("https://peryn.ai/api/live"));
-  assert.ok(urls.slice(0, 12).includes("https://api.prlscan.com/v1/pools"));
-  assert.equal(urls.filter((u) => u === "https://pearl.luckypool.io/api/stats").length, 1);
-  assert.deepEqual(urls.slice(12).sort(), ["https://node.pearlhub.net/chain/blocks.json", "https://pearlfortune.org/api/v1/blocks?page=1"]);
+  // Every listed pool, from its own reply; nothing from miningpoolstats or the explorer's table.
+  assert.deepEqual(r.body.rows.map((row) => row.name).sort(), LISTED_POOLS.map((p) => p.name).sort());
+  assert.ok(r.body.rows.every((row) => row.hashrate > 0 && row.source === "pool"), JSON.stringify(r.body.rows.map((row) => [row.name, row.hashrate])));
+  assert.equal(r.body.source, "lordofpearls");
+  // Seventeen reads for the table (our node's blocks, ten pools, Pearl Fortune's fee rate, Peryn's launch state,
+  // skypool's terms and blocks, prlscan's counts, delisted PearlHash's stats), the tip block from our Blockbook, then
+  // the newest blocks of each pool whose luck is taken out of Real Cost. Our node's blocks and HeroMiners', Lucky
+  // Pool's, Jetski's and PearlHash's come from the table's own reads, not a second fetch. Nothing from
+  // miningpoolstats or the explorer.
+  assert.equal(urls.length, 20);
+  assert.ok(!urls.some((u) => /miningpoolstats|lordofpearls/.test(u)), urls.join(" "));
+  for (const u of ["https://node.pearlhub.net/chain/blocks.json", "https://pearlfortune.org/api/v1/stats/pool-fee-rate", "https://app.peryn.ai/api/pool/live",
+    "https://peryn.ai/api/live", "https://www.f2pool.com/", "https://api.main.skypool.xyz/v1/prl/config",
+    "https://api.main.skypool.xyz/v1/prl/blocks?limit=10", "https://api.prlscan.com/v1/pools", "https://pearlhash.xyz/api/stats",
+    "https://pearlhash.io/api/v1/pearl/pool"]) assert.ok(urls.slice(0, 17).includes(u), u);
+  for (const u of ["https://pearl.luckypool.io/api/stats", "https://pearl.jetskipool.ai/api/stats", "https://pearl.herominers.com/api/stats",
+    "https://node.pearlhub.net/chain/blocks.json", "https://api.prlscan.com/v1/pools"]) assert.equal(urls.filter((x) => x === u).length, 1, u);
+  assert.deepEqual(urls.slice(17), ["https://node.pearlhub.net/api/v2/block/1000", "https://pearlfortune.org/api/v1/blocks?page=1",
+    "https://pearlhash.io/api/v1/pearl/blocks?limit=100"]);
+  // The network from our node: the tip's difficulty and coinbase, 432 blocks in its last 24 hours.
+  const n = r.body.network;
+  assert.deepEqual([n.source, n.difficulty, n.reward, n.blockTime, n.ts], ["node", 62000000, 2159, 200, T0 - 30]);
+  near(n.hashrate, 62000000 * WORK / 200);
+  const by = Object.fromEntries(r.body.rows.map((row) => [row.name, row]));
+  assert.deepEqual(["F2Pool", "Jetski", "skypool.org", "AlphaPool", "Pearlhash.io"].map((n) => [n, by[n].scheme, by[n].fee, by[n].feeFromPoolAPI]),
+    [["F2Pool", "PPS", 1, true], ["Jetski", "PPLNS", 1, true], ["skypool.org", "PPS", 1, true], ["AlphaPool", "PROP", 1, true], ["Pearlhash.io", "PPLNS", 1, true]]);
+  // Pearlhash.io: both of its schemes, PPS priced at theory as PF's and Peryn's are.
+  const phio = by["Pearlhash.io"];
+  assert.deepEqual([phio.id, phio.hashrate, phio.miners, phio.lastBlockTime, phio.payouts.map((p) => [p.scheme, p.fee, p.estimated])],
+    ["https://pearlhash.io/", 1958255189973239000, 822, 1796895656, [["PPS", 1, true], ["PPLNS", 1, true]]]);
+  assert.equal(phio.payouts[0].grossPerPH, phio.theoreticalEarningsPerPH);
+  // F2Pool's page in English, whatever language the Worker's region would get.
+  assert.equal(urls.headers["https://www.f2pool.com/"]?.["accept-language"], "en");
+  // The first snapshot is the first hour of our own record: a point, no 7-day average yet.
+  assert.deepEqual(by.Kryptex.history, [{ ts: Math.floor(T0 / 3600) * 3600 + 1800, hashrate: 4e19 }]);
+  assert.equal(by.Kryptex.averageHashrate7d, null);
   assert.equal(r.body.rows.find((row) => row.name === "Lucky Pool").scheme, "PROP");
   const peryn = r.body.rows.find((row) => row.name === "Peryn");
   assert.deepEqual([peryn.fee, peryn.miners, peryn.payouts.map((p) => [p.scheme, p.founding?.fee])], [1, 35, [["PPS+", 0.5], ["PPLNS", 0]]]);
@@ -641,6 +579,94 @@ test("overview API: public no-store, capped budgets, full comparison and no pers
   assert.equal(pplns.payouts[0].realFeePeriod, null);
   assert.equal(env.DB.rows("SELECT * FROM groups").length, 0);
   assert.ok(env.DB.rows("SELECT * FROM kv WHERE k LIKE 'pb:%'").length >= 4);
+});
+test("delisted view: PearlHash's row only with the owner's key; its failed read marks nothing partial", async () => {
+  setNow(T0);
+  const env = makeEnv({ DELISTED_VIEW_KEY: "owner-key" });
+  mock(env);
+  const names = async (headers) => (await call(env, "GET", "/v1/pools?real_cost=rolling", undefined, headers)).body.rows.map((r) => r.name);
+  for (const headers of [{}, { "x-delisted-view": "" }, { "x-delisted-view": "wrong" }, { authorization: "Bearer owner-key" }])
+    assert.ok(!(await names(headers)).includes("PearlHash"), JSON.stringify(headers));
+  const view = await call(env, "GET", "/v1/pools?real_cost=rolling", undefined, { "x-delisted-view": "owner-key" });
+  assert.equal(view.headers.get("cache-control"), "no-store");
+  const ph = view.body.rows.find((r) => r.name === "PearlHash");
+  assert.deepEqual([ph.id, ph.hashrate, ph.scheme, ph.fee, ph.miners], ["https://pearlhash.xyz/", 1.36e19, "PROP", 1, null]);
+  near(ph.share, 1.36e19 / view.body.network.hashrate);
+  assert.equal(view.body.rows.length, LISTED_POOLS.length + 1);
+  // Peryn's Real Cost tiers (its Founding Miners' figure) likewise: the standard figure for all, both tiers for the owner.
+  const end = T0 - 86400, tier = (t, medianPercent) => ({ pool: "Peryn", scheme: "PPS+", tier: t, netPRL: 99, expectedPRL: 100,
+    medianPercent, start: end - 5 * 86400, end, measuredAt: end + 1800, estimated: true, sampleCount: 5, activeDays: 5, addresses: 3,
+    theoryBasis: "hashrate_chain" });
+  for (const o of [tier("standard", 2.1), tier("founding", 0.61)])
+    env.DB.raw.prepare("INSERT OR REPLACE INTO kv (k,v,ts) VALUES (?,?,?)").run(`public:realfees:Peryn:${o.tier}`, JSON.stringify(o), end);
+  const perynPPS = async (headers) => (await call(env, "GET", "/v1/pools?real_cost=rolling", undefined, headers)).body.rows
+    .find((r) => r.name === "Peryn").payouts.find((p) => p.scheme === "PPS+");
+  for (const headers of [{}, { "x-delisted-view": "wrong" }]) {
+    const p = await perynPPS(headers);
+    near(p.realFeePercent, 2.1); assert.equal(p.realFeeTier, undefined); assert.equal(p.realFeeTiers, undefined);
+  }
+  const owner = await perynPPS({ "x-delisted-view": "owner-key" });
+  near(owner.realFeePercent, 2.1); assert.equal(owner.realFeeTier, "standard"); near(owner.realFeeTiers.founding, 0.61);
+  // Without the secret configured nobody gets it, the right header included.
+  const closed = makeEnv();
+  mock(closed);
+  assert.ok(!(await call(closed, "GET", "/v1/pools", undefined, { "x-delisted-view": "owner-key" })).body.rows.some((r) => r.name === "PearlHash"));
+  // PearlHash down: the public snapshot is whole; the view keeps the row with no hashrate.
+  setNow(T0 + 400);
+  const down = makeEnv({ DELISTED_VIEW_KEY: "owner-key" }), urls = mock(down);
+  const fetchAll = globalThis.fetch;
+  globalThis.fetch = (url, init) => String(url).includes("pearlhash.xyz") ? Promise.resolve(new Response("down", { status: 503 })) : fetchAll(url, init);
+  const pub = await call(down, "GET", "/v1/pools");
+  assert.equal(pub.body.partial, false);
+  assert.equal(urls.filter((u) => u.includes("pearlhash.xyz")).length, 0);
+  const kept = (await call(down, "GET", "/v1/pools", undefined, { "x-delisted-view": "owner-key" })).body.rows.find((r) => r.name === "PearlHash");
+  assert.deepEqual([kept.hashrate, kept.fee], [null, 1]);
+});
+test("prlscan: where our node can't count, its 24h count and last block stand in; our node's win, and the two are checked", async () => {
+  setNow(T0);
+  const owners = { [KRYPTEX_ADDRESS]: "https://prl.kryptex.network/" };
+  const putOwners = (env) => env.DB.prepare("INSERT INTO kv (k, v, ts) VALUES ('public:chain-orphans:v1', ?, ?)")
+    .bind(JSON.stringify({ since: T0 - 86400, orphans: [], counters: {}, owners }), T0).run();
+  const warn = console.warn, warnings = [];
+  console.warn = (...a) => warnings.push(a.join(" "));
+  try {
+    // Our node counts Kryptex (432 blocks in its day, every other one Kryptex's): its 216, labelled chain. F2Pool's
+    // address is unknown to our owners: prlscan's 20.
+    let env = makeEnv(); mock(env); await putOwners(env);
+    let by = Object.fromEntries((await call(env, "GET", "/v1/pools")).body.rows.map((r) => [r.name, r]));
+    assert.deepEqual([by.Kryptex.blocksPerDay, by.Kryptex.blocksSource, by.F2Pool.blocksPerDay, by.F2Pool.blocksSource], [216, "chain", 20, "prlscan"]);
+    // prlscan's 24 hours (to T0 − 60) hold the same 216 Kryptex blocks: only F2Pool's unknown address is logged.
+    assert.deepEqual(warnings.filter((w) => w.startsWith("prlscan check")), ["prlscan check: F2Pool: prlscan credits prl1pf2, our owners don't know it"]);
+    // Our node down: every count prlscan has, and its last block.
+    warnings.length = 0; setNow(T0); env = makeEnv(); mock(env, { fallback: true }); await putOwners(env);
+    by = Object.fromEntries((await call(env, "GET", "/v1/pools")).body.rows.map((r) => [r.name, r]));
+    assert.deepEqual([by.Kryptex.blocksPerDay, by.Kryptex.blocksSource, by.Kryptex.lastBlockTime, by.F2Pool.blocksPerDay, by.F2Pool.blocksSource],
+      [216, "prlscan", T0 - 60, 20, "prlscan"]);
+    // A pool prlscan doesn't list: nothing made up.
+    assert.deepEqual([by.Jetski.blocksPerDay, "blocksSource" in by.Jetski], [null, false]);
+  } finally { console.warn = warn; }
+});
+test("prlscan: a reply older than 30 minutes is none; entries by our owners' address, else by host; mismatches named", () => {
+  setNow(T0);
+  const reply = prlscanReply([
+    { website_url: "https://pool.kryptex.com/prl", address: "prl1pk", blocks_24h: 202, last_block_at: "2026-09-21T00:00:00Z" },
+    { website_url: "https://pearl.herominers.com", address: "prl1pnewhero", blocks_24h: 5 },
+    { website_url: "https://broken.example/", blocks_24h: -1 }, { website_url: "javascript:x", blocks_24h: 3 }]);
+  const scan = prlscanPools(reply, T0);
+  assert.deepEqual(scan.items.map((p) => [p.url, p.blocks, p.address]),
+    [["https://pool.kryptex.com/prl", 202, "prl1pk"], ["https://pearl.herominers.com/", 5, "prl1pnewhero"]]);
+  for (const bad of [null, {}, prlscanReply([], 1801), prlscanReply([], -301), { ...reply, items: null }, { ...reply, updated_at: "soon" }])
+    assert.equal(prlscanPools(bad, T0), null, JSON.stringify(bad));
+  const owners = { prl1pk: "https://prl.kryptex.network/", prl1pheroold: "https://pearl.herominers.com/" };
+  assert.equal(prlscanFor(scan, owners, "https://prl.kryptex.network/").blocks, 202);
+  assert.equal(prlscanFor(scan, {}, "https://prl.kryptex.network/").blocks, 202);      // same pool by name
+  assert.equal(prlscanFor(scan, owners, "https://pearl.herominers.com/").blocks, 5);    // by host
+  assert.equal(prlscanFor(scan, owners, "https://unlisted.example/"), null);
+  assert.equal(prlscanFor(null, owners, "https://prl.kryptex.network/"), null);
+  // HeroMiners paid from a new address: logged, never taken into our owners.
+  const rows = [{ name: "Kryptex", url: "https://prl.kryptex.network/" }, { name: "HeroMiners", url: "https://pearl.herominers.com/" }];
+  assert.deepEqual(prlscanMismatches(scan, null, owners, rows, T0), ["HeroMiners: prlscan credits prl1pnewhero, our owners don't know it"]);
+  assert.deepEqual(owners, { prl1pk: "https://prl.kryptex.network/", prl1pheroold: "https://pearl.herominers.com/" });
 });
 test("overview API: the luck bookkeeping is handed to waitUntil, not awaited by the reply", async () => {
   setNow(T0);
@@ -653,14 +679,15 @@ test("overview API: the luck bookkeeping is handed to waitUntil, not awaited by 
   await Promise.all(tasks);
   assert.ok(env.DB.rows("SELECT * FROM kv WHERE k LIKE 'pb:%'").length >= 4);
 });
-test("overview fallback: missing emission never treated as negative reward; own API supplies reward", async () => {
+test("overview fallback: without our node the network comes from Kryptex's own reply", async () => {
   setNow(T0);
   const env = makeEnv();
   mock(env, { fallback: true });
   const r = await call(env, "GET", "/v1/pools");
   assert.equal(r.status, 200);
-  assert.equal(r.body.source, "miningpoolstats");
-  assert.equal(r.body.network.reward, 2000);
+  // 2.1 apps read any other value as miningpoolstats' 1,000-block samples.
+  assert.equal(r.body.source, "lordofpearls");
+  assert.deepEqual([r.body.network.source, r.body.network.hashrate, r.body.network.reward], ["kryptex", 9e19, 2000]);
   assert.ok(r.body.network.prlPerTHDay > 0);
   assert.equal(r.body.partial, true);
 });
@@ -675,7 +702,8 @@ test("overview API: upstream failure and read limiter cannot fabricate successfu
 // Pearl Fortune's summary fails `failures` times, then answers; every other feed answers as in mock().
 const flakyFortune = (env, failures) => {
   const urls = mock(env), base = globalThis.fetch, warnings = [], warn = console.warn;
-  console.warn = (...a) => warnings.push(a.join(" "));
+  // The feeds' own lines (prlscan's check against our node logs its own).
+  console.warn = (...a) => { const line = a.join(" "); if (!line.startsWith("prlscan check")) warnings.push(line); };
   let calls = 0;
   globalThis.fetch = async (url, init) => {
     if (String(url) !== "https://pearlfortune.org/api/v1/summary") return base(url, init);
@@ -700,6 +728,19 @@ test("overview feeds: a pool's own API that fails once is read again a second la
     assert.deepEqual(r.body.rows.find((row) => row.name === "F2Pool").payouts.map((p) => p.mergeBonus), [{ coin: "NOCK", minPercent: 1, maxPercent: 2 }]);
   } finally { f.restore(); }
 });
+test("overview feeds: a pool whose read failed twice keeps its last hour's hashrate, not recorded again", async () => {
+  setNow(T0);
+  const env = makeEnv(), f = flakyFortune(env, 2), hour = Math.floor(T0 / 3600) * 3600;
+  await env.DB.prepare("INSERT INTO kv (k, v, ts) VALUES ('public:pool-hashrate:v1', ?, ?)")
+    .bind(JSON.stringify({ v: 1, pools: { "https://pearlfortune.org/": [[hour - 3600, 8e18, 12], [hour, 9e18, 4]] } }), T0).run();
+  try {
+    const r = await call(env, "GET", "/v1/pools");
+    const pf = r.body.rows.find((row) => row.name === "Pearl Fortune");
+    assert.deepEqual([r.body.partial, pf.hashrate, pf.feeFromPoolAPI], [true, 9e18, false]);
+    assert.deepEqual(JSON.parse(env.DB.one("SELECT v FROM kv WHERE k = 'public:pool-hashrate:v1'").v).pools["https://pearlfortune.org/"],
+      [[hour - 3600, 8e18, 12], [hour, 9e18, 4]]);
+  } finally { f.restore(); }
+});
 test("overview feeds: Pearl Fortune's fee rate failing alone keeps the snapshot whole with the fallback PPS fee", async () => {
   setNow(T0);
   const env = makeEnv(), f = flakyFortune(env, 0), base = globalThis.fetch;
@@ -715,7 +756,7 @@ test("overview feeds: Pearl Fortune's fee rate failing alone keeps the snapshot 
     assert.deepEqual(f.warnings, ["overview feed failed: Pearl Fortune fee rate, HTTP 502"]);
   } finally { f.restore(); }
 });
-test("overview feeds: a second failure leaves the snapshot partial; the pool table's own feeds are not retried", async () => {
+test("overview feeds: a second failure leaves the snapshot partial; our node's feed is read twice too", async () => {
   setNow(T0);
   const env = makeEnv(), f = flakyFortune(env, 2);
   try {
@@ -730,9 +771,9 @@ test("overview feeds: a second failure leaves the snapshot partial; the pool tab
   console.warn = (...a) => warnings.push(a.join(" "));
   try {
     assert.equal((await call(env2, "GET", "/v1/pools")).body.partial, true);
-    assert.equal(urls.filter((u) => u === "https://lordofpearls.xyz/pools").length, 1);
-    assert.ok(warnings.includes("overview feed failed: lordofpearls pools, attempt 1, HTTP 503"), warnings.join(" | "));
-    assert.ok(warnings.includes("overview feed failed: lordofpearls api, attempt 1, HTTP 503"), warnings.join(" | "));
+    // The table's two reads, then the luck bookkeeping's.
+    assert.equal(urls.filter((u) => u === "https://node.pearlhub.net/chain/blocks.json").length, 3);
+    assert.ok(warnings.includes("overview feed failed: node blocks, attempt 2, HTTP 503"), warnings.join(" | "));
   } finally { console.warn = warn; }
 });
 test("shared source: API callers reuse the durable snapshot and refresh after five minutes", async () => {
@@ -743,11 +784,11 @@ test("shared source: API callers reuse the durable snapshot and refresh after fi
   setNow(T0 + 200);
   const next = await call(env, "GET", "/v1/pools");
   assert.equal(next.body.ts, first.body.ts);
-  assert.equal(urls.length, 14);
+  assert.equal(urls.length, 20);
   setNow(T0 + 301);
   const refreshed = await call(env, "GET", "/v1/pools");
   assert.equal(refreshed.body.ts, T0 + 301);
-  assert.equal(urls.length, 28);
+  assert.equal(urls.length, 40);
 });
 test("shared source: an upstream outage retains timestamped data, then expires it", async () => {
   setNow(T0);
@@ -788,5 +829,7 @@ test("shared source: independent regions share an atomic lease and an expired le
 
 test("shared contract: Swift fixture is produced by the same public normalization as Web", () => {
   const contract = JSON.parse(fixture("shared_overview.json"));
-  assert.deepEqual(JSON.parse(JSON.stringify(buildOverview(contract.inputs.rows, contract.snapshot.network, contract.inputs.extras))), contract.snapshot.rows);
+  const rows = buildOverview(contract.inputs.rows, contract.snapshot.network, contract.inputs.extras)
+    .map((r) => ({ ...r, ...hashTrend(contract.inputs.hashHistory, r.id, contract.inputs.t) }));
+  assert.deepEqual(JSON.parse(JSON.stringify(rows)), contract.snapshot.rows);
 });

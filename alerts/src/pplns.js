@@ -1,10 +1,15 @@
 // Public pool work and attributed block counters only; no miner credentials.
 import { now } from "./http.js";
-import { HERO, SHARE_YIELD_DAYS, rollingShareMeasurement, validRollingShareMeasurement } from "./shareyield.js";
+import { HERO, PEARLHASH, SHARE_YIELD_DAYS, rollingShareMeasurement, rollingPearlHashMeasurement, validRollingShareMeasurement } from "./shareyield.js";
 
 // MIN_WINDOW is observed time, not span: holes left by gaps do not count towards it.
 // The PPLNS cost estimate keeps its seven-day span; block luck reads the full fortnight.
 const DAY = 86400, MIN_WINDOW = 5 * DAY, FEE_SPAN = 7 * DAY, KEEP = 14 * DAY, MAX_GAP = 1800, MAX_SEGMENTS = 400;
+/// A pool whose source names a longer `span` (Jetski: a week of its work is worth ~38 blocks, 2026-11-27) reaches back
+/// up to it when the week falls short of MIN_PPLNS_BLOCKS, so it keeps that much history. Only such a pool's history
+/// grows past MAX_SEGMENTS (code from before 2026-11-27 reads a longer one as corrupt and starts it again).
+export const LONG_SPAN = 30 * DAY;
+const LONG_SEGMENTS = 1000;
 /// A cost estimate also needs the window's work to be worth this many blocks. Luck over N
 /// expected blocks swings about ±1/√N: ±10% at 100, while 4 blocks read as −24%.
 export const MIN_PPLNS_BLOCKS = 100;
@@ -37,6 +42,8 @@ export function pplnsPoint(snapshot, row) {
   const unit = snapshot.network?.prlPerTHDay;
   if (snapshot.stale || row.solo || !payout || !row.id || !row.name ||
       !finite(snapshot.ts) || snapshot.ts <= 0 || !finite(row.hashrate) || row.hashrate < 0 ||
+      // More than the whole network is a unit mistake (HeroMiners' rebuild, 2026-11-18: 1.4e28 H/s), not work.
+      (finite(row.share) && row.share > 1) ||
       !Number.isSafeInteger(row.lifetimeBlocks) || row.lifetimeBlocks < 0 ||
       !finite(unit) || unit <= 0 || !finite(snapshot.network?.reward) || snapshot.network.reward <= 0 ||
       !finite(payout.fee) || payout.fee < 0 || payout.fee > 100) return null;
@@ -51,10 +58,11 @@ const validPoint = (p) => p && finite(p.ts) && p.ts > 0 && finite(p.hashPH) && p
 const optional = (v) => v === undefined || finite(v) && v >= 0;
 const validSegment = (s) => s && finite(s.start) && s.start > 0 && finite(s.end) && s.end > s.start &&
   s.end - s.start <= 3600 && finite(s.netPRL) && s.netPRL >= 0 && finite(s.expectedPRL) && s.expectedPRL >= 0 &&
-  optional(s.grossPRL) && optional(s.work) &&
+  optional(s.grossPRL) && optional(s.work) && optional(s.expectedBlocks) &&
   Number.isSafeInteger(s.blocks) && s.blocks >= 0 && Number.isSafeInteger(s.samples) && s.samples > 0;
+const segExpectedBlocks = (s, fallbackReward) => (finite(s.expectedBlocks) ? s.expectedBlocks : s.expectedPRL / fallbackReward);
 const validHistory = (h) => h && typeof h.id === "string" && typeof h.pool === "string" && validPoint(h.last) &&
-  Array.isArray(h.segments) && h.segments.length <= MAX_SEGMENTS && h.segments.every((s, i) =>
+  Array.isArray(h.segments) && h.segments.length <= LONG_SEGMENTS && h.segments.every((s, i) =>
     validSegment(s) && (!i || s.start >= h.segments[i - 1].end)) &&
   (!h.segments.length || h.segments.at(-1).end <= h.last.ts);
 
@@ -63,14 +71,16 @@ const validHistory = (h) => h && typeof h.id === "string" && typeof h.pool === "
 const RENAMED = { Pearlski: "Jetski" };
 const currentName = (name) => (Object.hasOwn(RENAMED, name) ? RENAMED[name] : name);
 
-export function extendPPLNSHistory(previous, id, pool, point) {
+/// `keep`: how far back segments are kept (KEEP, or a long-span pool's span and a day).
+export function extendPPLNSHistory(previous, id, pool, point, keep = KEEP) {
   if (!validPoint(point)) throw new Error("invalid_pplns_point");
   if (!validHistory(previous) || previous.id !== id || currentName(previous.pool) !== pool) return { id, pool, last: point, segments: [] };
   // Renamed: the same history under the new name, so even a cached read rewrites it once.
   if (previous.pool !== pool) previous = { ...previous, pool };
   const last = previous.last, dt = point.ts - last.ts;
   if (dt <= 0) return previous; // Cached reads and concurrent callers cannot count the same work twice.
-  const segments = previous.segments.filter((s) => s.end > point.ts - KEEP).slice(1 - MAX_SEGMENTS).map((s) => ({ ...s }));
+  const segments = previous.segments.filter((s) => s.end > point.ts - keep)
+    .slice(1 - (keep > KEEP ? LONG_SEGMENTS : MAX_SEGMENTS)).map((s) => ({ ...s }));
   // A gap, a counter that went back or an implausible jump leaves a hole: that interval's
   // blocks and its expected output are both left out, and the rest of the window stays.
   const hole = () => ({ id, pool, last: point, segments });
@@ -78,16 +88,46 @@ export function extendPPLNSHistory(previous, id, pool, point) {
   const blocks = point.blocks - last.blocks, reward = (last.reward + point.reward) / 2;
   const grossPRL = blocks * reward, netPRL = grossPRL * (1 - (last.fee + point.fee) / 200);
   const expectedPRL = (last.hashPH * last.unit + point.hashPH * point.unit) / 2 * dt / DAY;
+  const expectedBlocks = expectedPRL / reward;
   const work = (last.hashPH + point.hashPH) / 2 * dt / DAY; // PH·days
-  if (!finite(netPRL) || !finite(expectedPRL) || !finite(work)) return hole();
+  if (!finite(netPRL) || !finite(expectedPRL) || !finite(expectedBlocks) || !finite(work)) return hole();
   // Far more blocks than the pool's work could find means the counter changed source.
-  if (blocks > Math.max(5, 10 * expectedPRL / reward)) return hole();
+  if (blocks > Math.max(5, 10 * expectedBlocks)) return hole();
   const tail = segments.at(-1);
-  if (tail && tail.end === last.ts && point.ts - tail.start <= 3600 && finite(tail.work)) {
+  if (tail && tail.end === last.ts && point.ts - tail.start <= 3600 && finite(tail.work) && finite(tail.expectedBlocks)) {
     tail.end = point.ts; tail.netPRL += netPRL; tail.grossPRL += grossPRL; tail.expectedPRL += expectedPRL;
-    tail.work += work; tail.blocks += blocks; tail.samples++;
-  } else segments.push({ start: last.ts, end: point.ts, netPRL, grossPRL, expectedPRL, work, blocks, samples: 1 });
+    tail.expectedBlocks += expectedBlocks; tail.work += work; tail.blocks += blocks; tail.samples++;
+  } else segments.push({ start: last.ts, end: point.ts, netPRL, grossPRL, expectedPRL, expectedBlocks, work, blocks, samples: 1 });
   return { id, pool, last: point, segments };
+}
+
+/// The work the pool's shares did in the time we observed (`segments`), in blocks: each listed block's effort spread
+/// evenly over its round (from the pool's block before it) and counted for the part of the round we observed; the round
+/// still open at `end` counts at the displayed rate. The first listed block's round began before the list: what we saw
+/// of it, up to its effort. Whole efforts of the blocks found in the window read a long open round as lost work, and a
+/// round begun before the window (or in a hole) as work done inside it: Pearl Fortune on 2026-11-23, 3.3 hours into a
+/// round with its last block, showed 4.13% for 2.76%.
+function observedWork(segments, blocks, end, reward) {
+  let j = 0;
+  // The observed seconds of (a, b] and the blocks the display expected in them; `a` never decreases.
+  const seen = (a, b) => {
+    while (j < segments.length && segments[j].end <= a) j++;
+    let time = 0, shown = 0;
+    for (let k = j; k < segments.length && segments[k].start < b; k++) {
+      const s = segments[k], lo = Math.max(a, s.start), hi = Math.min(b, s.end);
+      if (hi > lo) { time += hi - lo; shown += segExpectedBlocks(s, reward) * (hi - lo) / (s.end - s.start); }
+    }
+    return { time, shown };
+  };
+  let work = 0, prev = null;
+  for (const [, ts, e] of blocks) {
+    if (prev === null) work += Math.min(e, seen(-Infinity, ts).shown);
+    else if (ts > prev) work += e * seen(prev, ts).time / (ts - prev);
+    else if (segments.some((s) => s.start < ts && ts <= s.end)) work += e; // found the same second as the one before
+    prev = ts;
+    if (prev >= end) return work;
+  }
+  return prev === null ? work : work + seen(prev, end).shown;
 }
 
 /// The cost estimate leaves block luck out. The chain says how many blocks the pool found for
@@ -95,59 +135,85 @@ export function extendPPLNSHistory(previous, id, pool, point) {
 /// how much work those blocks took (Σ effort, each block's shares ÷ difficulty), so its luck
 /// is blocks ÷ Σ effort. Dividing that out leaves the fee and the work the pool loses: what a
 /// miner gives up in the long run. Pools that publish no per-block effort get no estimate here.
-export function pplnsMeasurement(history, t = now(), effort = null) {
+/// `longest`: a week worth fewer than MIN_PPLNS_BLOCKS reads back up to this span instead (as far as both the
+/// history and the pool's list go), with the list alone (no daily totals).
+export function pplnsMeasurement(history, t = now(), effort = null, longest = FEE_SPAN, span = FEE_SPAN) {
   if (!validHistory(history) || !validEffort(effort)) return null;
-  const end = history.last.ts, daily = dailyPart(effort, end);
-  const segments = history.segments.filter((s) => s.end > end - FEE_SPAN && s.start >= (daily ? daily.from : effort.since));
+  const end = history.last.ts, daily = span === FEE_SPAN ? dailyPart(effort, end) : null;
+  const segments = history.segments.filter((s) => s.end > end - span && s.start >= (daily ? daily.from : effort.since));
   if (!segments.length) return null;
   const start = segments[0].start;
   const sum = (field) => segments.reduce((total, s) => total + s[field], 0);
   const covered = segments.reduce((total, s) => total + s.end - s.start, 0);
-  if (covered < MIN_WINDOW || end - start > FEE_SPAN + 3600 || end > t + 60 || end < t - 1800) return null;
+  if (covered < MIN_WINDOW || end - start > span + 3600 || end > t + 60 || end < t - 1800) return null;
   // Net at today's fee, not the one each segment was written with: what a miner pays from now on.
   const fee = history.last.fee;
   const gross = segments.reduce((total, s) => total + (s.grossPRL ?? (fee < 100 ? s.netPRL / (1 - fee / 100) : NaN)), 0);
   const netPRL = gross * (1 - fee / 100), expectedPRL = sum("expectedPRL");
   if (!finite(netPRL) || !finite(expectedPRL) || expectedPRL <= 0) return null;
-  const expectedBlocks = expectedPRL / history.last.reward;
-  if (!(expectedBlocks >= MIN_PPLNS_BLOCKS)) return null;
+  const expectedBlocks = segments.reduce((total, s) => total + segExpectedBlocks(s, history.last.reward), 0);
+  if (!(expectedBlocks >= MIN_PPLNS_BLOCKS)) return span < longest && !daily ? pplnsMeasurement(history, t, effort, longest, longest) : null;
   // The pool's blocks inside observed time: holes drop the pool's blocks as they drop the chain's.
-  let i = 0, poolBlocks = 0, orphans = 0, work = 0;
-  for (const [, ts, e, orphan] of effort.blocks) {
-    while (i < segments.length && segments[i].end < ts) i++;
+  const listed = [];
+  for (let i = 0, k = 0; k < effort.blocks.length; k++) {
+    const b = effort.blocks[k];
+    while (i < segments.length && segments[i].end < b[1]) i++;
     if (i === segments.length) break;
-    if (ts <= segments[i].start) continue;
-    poolBlocks++; orphans += orphan; work += e;
+    if (b[1] > segments[i].start) listed.push(b);
   }
   if (daily) {
     // Daily totals also count blocks found while we saw nothing; luck is read as their mean effort,
     // which those do not tilt, but most of the time must have been seen.
     const seen = segments.reduce((total, s) => total + Math.max(0, Math.min(s.end, daily.until) - Math.max(s.start, daily.from)), 0);
-    if (seen < (daily.until - daily.from) * .9) return pplnsMeasurement(history, t, { since: effort.since, blocks: effort.blocks });
-    poolBlocks += daily.blocks; orphans += daily.orphans; work += daily.work;
+    if (seen < (daily.until - daily.from) * .9) return pplnsMeasurement(history, t, { since: effort.since, blocks: effort.blocks }, longest);
   }
+  // The pool's blocks, orphans and work, and the output its display expected, up to `until` (the end, or a block).
+  const upto = (until) => {
+    const mine = listed.filter((b) => b[1] <= until);
+    let expPRL = 0, expBlocks = 0;
+    for (const s of segments) {
+      const frac = Math.min(1, Math.max(0, (until - s.start) / (s.end - s.start)));
+      if (frac > 0) { expPRL += s.expectedPRL * frac; expBlocks += segExpectedBlocks(s, history.last.reward) * frac; }
+    }
+    return { poolBlocks: (daily?.blocks ?? 0) + mine.length, orphans: (daily?.orphans ?? 0) + mine.reduce((n, b) => n + b[3], 0),
+      work: (daily?.work ?? 0) + observedWork(segments, effort.blocks, until, history.last.reward),
+      expectedPRL: expPRL, expectedBlocks: expBlocks };
+  };
+  let read = upto(end);
   // The pool's list must describe the blocks the chain credits it with.
-  const chainBlocks = sum("blocks"), kept = poolBlocks - orphans;
-  if (!poolBlocks || !(work > 0) || Math.abs(chainBlocks - kept) > Math.max(3, kept * .05)) return null;
+  const chainBlocks = sum("blocks"), kept = read.poolBlocks - read.orphans;
+  if (!read.poolBlocks || !(read.work > 0) || Math.abs(chainBlocks - kept) > Math.max(3, kept * .05)) return null;
+  // Our chain counter can trail the pool's list by a few blocks for hours (Pearl Fortune, 2026-11-20 to 22: up to 3
+  // behind, each time caught up). Blocks the chain has not credited yet are not in netPRL either, so with a list that
+  // covers the window the reading ends at the last block the chain has credited: the same blocks on both sides.
+  // (With daily totals the list may also hold blocks found in our holes, which the chain count leaves out.)
+  if (!daily && kept > chainBlocks && chainBlocks > 0) {
+    const credited = listed.filter((b) => !b[3]).at(chainBlocks - 1);
+    if (credited) read = upto(credited[1]);
+  }
+  const { poolBlocks, orphans, work } = read;
+  if (!poolBlocks || !(work > 0) || !(read.expectedPRL > 0) || !(read.expectedBlocks >= MIN_PPLNS_BLOCKS)) return null;
   // Luck out: × the pool's mean effort per block (its blocks ÷ the work they took, inverted).
   // Its own shares above the hashrate it displays mean the display runs low: the shares are the
   // work its miners did, so the baseline becomes the blocks the chain saw plus orphans, at the
   // reward those blocks paid (fee and orphans remain). Below it, miners did work that never
   // became shares, and the display stays the baseline. (Pricing that baseline at the latest
   // block reward read ~0.4% low while the reward fell: HeroMiners at fee 0 showed −0.44%.)
-  const ratio = Math.min(netPRL / expectedPRL * work / poolBlocks,
-    chainBlocks ? (1 - fee / 100) * chainBlocks / (chainBlocks + orphans) : Infinity);
+  const rawRatio = netPRL / read.expectedPRL * work / poolBlocks;
+  const cap = chainBlocks ? (1 - fee / 100) * chainBlocks / (chainBlocks + orphans) : Infinity;
+  const ratio = Math.min(rawRatio, cap), capped = rawRatio > cap;
   if (!finite(ratio)) return null;
-  return { id: history.id, pool: history.pool, scheme: "PPLNS", start, end, netPRL, expectedPRL, expectedBlocks,
-    poolBlocks, orphans, work, luck: poolBlocks / work, ratio,
+  return { id: history.id, pool: history.pool, scheme: "PPLNS", start, end, netPRL,
+    expectedPRL: read.expectedPRL, expectedBlocks: read.expectedBlocks,
+    poolBlocks, orphans, work, luck: poolBlocks / work, ratio, rawRatio, capped, feePercent: fee,
     estimated: true, sampleCount: sum("samples"), blocksSample: chainBlocks, covered, theoryBasis: "pool_effort" };
 }
 
 export function validPPLNSMeasurement(o, t = now()) {
-  if (o?.theoryBasis === "accepted_share_rounds") return validRollingShareMeasurement(o, t);
+  if (o?.theoryBasis === "accepted_share_rounds" || o?.theoryBasis === "accepted_share_work") return validRollingShareMeasurement(o, t);
   return !!o && typeof o.id === "string" && typeof o.pool === "string" && o.scheme === "PPLNS" &&
     o.theoryBasis === "pool_effort" && o.estimated === true &&
-    finite(o.start) && o.start > 0 && finite(o.end) && o.end - o.start >= MIN_WINDOW && o.end - o.start <= FEE_SPAN + 3600 &&
+    finite(o.start) && o.start > 0 && finite(o.end) && o.end - o.start >= MIN_WINDOW && o.end - o.start <= LONG_SPAN + 3600 &&
     o.end <= t + 60 && o.end >= t - 1800 && finite(o.netPRL) && o.netPRL >= 0 &&
     finite(o.expectedPRL) && o.expectedPRL > 0 && finite(o.expectedBlocks) && o.expectedBlocks >= MIN_PPLNS_BLOCKS &&
     Number.isSafeInteger(o.poolBlocks) && o.poolBlocks > 0 && finite(o.work) && o.work > 0 &&
@@ -323,6 +389,34 @@ export function addressOwners(previous, lop, rows) {
   return Object.keys(owners).length <= MAX_OWNERS ? owners : fresh;
 }
 
+/// Payout addresses learned from the pools' own block lists (`listed`: row id → heights it says it found), now that
+/// the explorer's names are no longer read (2026-11-18). An address no pool is known by becomes one pool's once at
+/// least two of the blocks that pool lists pay it on our node's main chain, and none of the blocks another pool lists
+/// does: a SOLO block pays its miner, and skypool listed one block that paid Kryptex's address (2026-11-18). A known
+/// address keeps its pool.
+export function learnOwners(owners, node, listed, t = now()) {
+  if (!validNodeBlocks(node, t) || !listed || typeof listed !== "object") return owners;
+  const byHeight = new Map(node.blocks.map((b) => [b[0], b[2]]));
+  const tally = new Map();     // address → Map(id → blocks)
+  for (const [id, heights] of Object.entries(listed)) {
+    if (!Array.isArray(heights)) continue;
+    for (const h of new Set(heights)) {
+      const i = byHeight.get(h), address = i == null ? null : node.miners[i];
+      if (typeof address !== "string") continue;
+      const by = tally.get(address) || new Map();
+      by.set(id, (by.get(id) || 0) + 1);
+      tally.set(address, by);
+    }
+  }
+  const next = { ...(owners || {}) };
+  for (const [address, by] of tally) {
+    if (Object.hasOwn(next, address) || by.size !== 1) continue;
+    const [[id, blocks]] = by;
+    if (blocks >= 2 && id.length <= 300) next[address] = id;
+  }
+  return Object.keys(next).length <= MAX_OWNERS ? next : owners;
+}
+
 /// A pool's orphan rate over the last week from the node's blocks: its side-branch blocks ÷ those
 /// plus its main-chain blocks, by block time.
 export function nodeOrphanWindow(node, chain, id, t = now()) {
@@ -341,12 +435,13 @@ export function nodeOrphanWindow(node, chain, id, t = now()) {
 }
 
 /// Earlier counter points: from a PPLNS history (its last counter, less the blocks of the segments
-/// after each point) or, for a pool without one, the explorer's own count of its last 24 hours.
+/// after each point) or, for a pool without one, its row's count of its last 24 hours.
 /// The walk back stops at the first hole (a gap, or a counter that went back or jumped): the blocks
 /// found in it are unknown, and taking them as none would put every earlier point too high.
 export function counterSeed(history, row, t) {
   if (!validHistory(history)) {
-    const day = row?.source === "lordofpearls" && row.sampleDays === 1 && Number.isSafeInteger(row.blocksSample) ? row.blocksSample : null;
+    const day = (row?.source === "pool" || row?.source === "lordofpearls") && row.sampleDays === 1 && Number.isSafeInteger(row.blocksSample)
+      ? row.blocksSample : null;
     return day != null && row.lifetimeBlocks - day >= 0 ? [[t - DAY, row.lifetimeBlocks - day]] : [];
   }
   const pts = [[history.last.ts, history.last.blocks]];
@@ -409,22 +504,24 @@ export const EFFORT_SOURCES = {
     parse: (o) => objects(o?.data?.blocks, (b) => /reject|fail|invalid/i.test(b?.submit_status || "") ? false :
       block(b?.block_height, Date.parse(b?.created_at) / 1000, b?.effort, /orphan/i.test(b?.submit_status || ""))),
   },
-  // The last 100 blocks: hash:time:difficulty:shares:orphaned:reward:solo. An orphan's
-  // shares move to the next block, so its effort is 0 and the work is still counted once.
+  // The last 100 blocks: hash:time:difficulty:shares:orphaned:reward:solo. On Pearl, Lucky Pool
+  // leaves orphaned="0" and sets reward="0" on orphaned blocks (verified on block 156256, v2 status
+  // "orphaned"); its round shares reset on orphans, so an orphan's own effort is real work.
   "https://pearl.luckypool.io/": {
     budget: "Lucky Pool",
     latest: "https://pearl.luckypool.io/api/stats",
-    parse: (o) => pairs(o?.pool?.blocks, (p, h) => p.length < 5 ? null : p[6] === "1" ? false :
-      block(h, p[1], shares(p[2], p[3]), p[4] === "1")),
-    // 31 UTC days: date (the day's last second), block, effort (Σ shares ÷ Σ difficulty), orphan, solo.
-    // For whole days it equals the block list (2026-10-17 to 19: 31, 25, 28 blocks, same effort).
+    parse: (o) => pairs(o?.pool?.blocks, (p, h) => p.length < 6 ? null : p[6] === "1" ? false :
+      block(h, p[1], shares(p[2], p[3]), p[4] === "1" || amount(p[5]) === 0)),
+    // 31 UTC days: date (the day's last second), block (canonical blocks only — excludes orphan),
+    // effort (mean effort of those canonical blocks), orphan, solo. Total blocks for the day are
+    // block + orphan, with 1.0 expected effort added per orphan since block-stats omits orphan effort.
     // A day with solo blocks is left out, which leaves a gap the week cannot cross.
     days: "https://pearl.luckypool.io/api/block-stats",
     parseDays: (o) => objects(o?.data, (d) => {
       const start = Number(d?.date) + 1 - DAY, n = d?.block, e = amount(d?.effort), o = d?.orphan ?? 0;
       if (Number(d?.solo ?? 0) !== 0) return false;
       return Number.isSafeInteger(start) && start > 0 && start % DAY === 0 && Number.isSafeInteger(n) && n >= 0 && e != null &&
-        Number.isSafeInteger(o) && o >= 0 && o <= n ? [start, n, n * e, o] : null;
+        Number.isSafeInteger(o) && o >= 0 ? [start, n + o, n * e + o, o] : null;
     }),
   },
   // hash:time:difficulty:shares:score:hash:status:reward:address:region:scheme. /api/stats has
@@ -447,11 +544,29 @@ export const EFFORT_SOURCES = {
     parse: (o) => pairs(Array.isArray(o) ? o : o?.pool?.blocks, (p, h) => p.length < 7 ? null : /^s/i.test(p[4] || "") || /solo/i.test(p[10] || "") ? false :
       block(h, p[1], shares(p[2], p[3]), /orphan/i.test(p[6]))),
   },
-  // The last 50 blocks, each with its effort and lifecycle ("orphan" when it lost the race).
+  // The last 50 blocks, each with its effort and lifecycle ("orphan" when it lost the race). Kept for the long span:
+  // 50 blocks is about nine days of it, so the list only grows by reading it every snapshot.
   "https://pearl.jetskipool.ai/": {
     budget: "Jetski",
+    span: LONG_SPAN,
+    keep: LONG_SPAN + DAY,
     latest: "https://pearl.jetskipool.ai/api/stats",
     parse: (o) => objects(o?.recent_blocks_found, (b) => block(b?.height, b?.time, b?.effort, /orphan/i.test(b?.lifecycle_status || ""))),
+  },
+  // /api/v1/pearl/blocks (2026-12-10): newest first, at most 100 a page, each with its effort (1 = the network
+  // difficulty's work) and status (waiting, confirmed, orphaned). `next` is the `before` cursor for older pages.
+  // About 12 blocks a day at ~3 EH/s, so the long span, as Jetski's, with cursor backfill up to 30 days.
+  "https://pearlhash.io/": {
+    budget: "Pearlhash.io",
+    span: LONG_SPAN,
+    keep: LONG_SPAN + DAY,
+    backfillSpan: LONG_SPAN + 3600,
+    latest: "https://pearlhash.io/api/v1/pearl/blocks?limit=100",
+    older: (e) => Number.isSafeInteger(e.cursor) && e.cursor > 0
+      ? `https://pearlhash.io/api/v1/pearl/blocks?limit=100&before=${e.cursor}` : null,
+    initialCursor: (o) => Number.isSafeInteger(o?.next) && o.next > 0 ? o.next : null,
+    next: (e, o) => Number.isSafeInteger(o?.next) && o.next > 0 && (e.cursor == null || o.next < e.cursor) ? o.next : null,
+    parse: (o) => objects(o?.blocks, (b) => block(b?.height, b?.found_at, b?.effort, /orphan/i.test(b?.status || ""))),
   },
 };
 
@@ -499,15 +614,21 @@ async function refreshEfforts(stored, ids, t, fetchJSON) {
     const source = EFFORT_SOURCES[id], before = stored.get(effortKey(id));
     let effort = validEffort(before) && (id !== HERO || before.sourceVersion === 2) ? before : null;
     const keep = source.keep ?? EFFORT_KEEP;
-    const short = !!effort?.blocks.length && effort.since > t - (source.backfillSpan ?? FEE_SPAN + 3600), backfill = short && !!source.older;
+    const short = !!effort?.blocks.length && effort.since > t - (source.backfillSpan ?? FEE_SPAN + 3600);
+    const olderUrl = short && source.older ? source.older(effort) : null, backfill = !!olderUrl;
     const [latest, older, daily] = await Promise.allSettled([fetchJSON(source.latest, source.budget),
-      backfill ? fetchJSON(source.older(effort), source.budget) : null,
+      backfill ? fetchJSON(olderUrl, source.budget) : null,
       short && source.days ? fetchJSON(source.days, source.budget) : null]);
     const oldest = effort?.blocks[0]?.[0];
     if (latest.status === "fulfilled") {
       const parsed = source.parse(latest.value);
       effort = mergeEfforts(effort, parsed, t, false, keep);
       if (id === HERO && effort && Array.isArray(parsed) && parsed.length) effort = { ...effort, observedAt: t, sourceVersion: 2 };
+      // Cursor-paginated lists (Pearlhash.io) expose their first older-page cursor on the newest page.
+      if (effort && source.initialCursor && (oldest == null || effort.blocks[0][0] !== oldest)) {
+        const init = source.initialCursor(latest.value);
+        if (Number.isSafeInteger(init) && init > 0) effort = { ...effort, cursor: init };
+      }
     }
     // The older page was asked for below the stored list; if the newest list started over, it no longer joins.
     const page = effort && backfill && effort.blocks[0][0] === oldest && older.status === "fulfilled" && older.value ? source.parse(older.value) : null;
@@ -516,6 +637,7 @@ async function refreshEfforts(stored, ids, t, fetchJSON) {
       // Read, so the next round asks for the page after it (`before` is the list it was chosen for).
       const cursor = source.next?.(before, older.value);
       if (Number.isSafeInteger(cursor) && cursor > 0) effort = { ...effort, cursor };
+      else if (source.initialCursor && effort.cursor !== undefined) { const { cursor: _, ...rest } = effort; effort = rest; }
     }
     if (effort && short && source.days && daily.status === "fulfilled" && daily.value) {
       const days = source.parseDays(daily.value)?.filter((d) => d[0] >= t - EFFORT_KEEP - DAY);
@@ -545,7 +667,7 @@ export function luckWindows(history, t = now()) {
     const work = sum((s) => s.work ?? s.expectedPRL / unit), expected = sum((s) => s.expectedPRL);
     if (!finite(gross) || !(work > 0) || !(expected > 0)) continue;
     out[name] = { start: segments[0].start, end, covered, blocks: sum((s) => s.blocks),
-      expectedBlocks: expected / reward, ratio: gross / expected,
+      expectedBlocks: sum((s) => segExpectedBlocks(s, reward)), ratio: gross / expected,
       grossPerPH: gross / work, theoreticalPerPH: expected / work };
   }
   return out;
@@ -557,10 +679,198 @@ const validLuck = (w, span, t) => !!w && finite(w.start) && finite(w.end) && w.e
   [w.expectedBlocks, w.ratio, w.grossPerPH, w.theoreticalPerPH].every((v) => finite(v) && v >= 0) &&
   w.expectedBlocks > 0 && w.theoreticalPerPH > 0;
 
+// ── PearlHash: its accepted-share rate, recorded to learn what its own numbers mean ───────
+// Delisted at its request (2026-11-17): its row only reaches the delisted view (overview.js), but the record goes on.
+
+/// PearlHash publishes no per-block effort, only `hashrate_diff_5m` in `/api/stats`: its accepted
+/// share difficulty per second (an account's value ÷ the pool's equals that account's share of
+/// an hourly payout). Per UTC day this keeps the observed seconds, the canonical blocks found and
+/// the blocks each reading predicts, up to 60 days, feeding its 30-day rolling output estimate.
+export const PEARLHASH_STATS = "https://pearlhash.xyz/api/stats";
+const PH_KEY = "public:pearlhash-work:v1", PH_DAYS = 60;
+const validPHPoint = (p) => !!p && finite(p.ts) && p.ts > 0 && Number.isSafeInteger(p.blocks) && p.blocks >= 0 &&
+  finite(p.diffRate) && p.diffRate >= 0 && finite(p.display) && p.display >= 0 && finite(p.difficulty) && p.difficulty > 0;
+const validPHDays = (days) => Array.isArray(days) && days.length <= PH_DAYS + 1 && days.every((d, i) => Array.isArray(d) &&
+  d.length === 5 && Number.isSafeInteger(d[0]) && d[0] % DAY === 0 && d.slice(1).every((v) => finite(v) && v >= 0) &&
+  Number.isSafeInteger(d[2]) && (!i || d[0] > days[i - 1][0]));
+
+/// Adds one observation. Like the PPLNS history, a gap, a counter that went back or an implausible
+/// jump leaves the interval out. Per day: [UTC day, seconds, blocks found, blocks predicted by the
+/// accepted-share rate at 2^48 hashes a unit, blocks predicted by the displayed hashrate].
+export function extendPearlHashWork(previous, point) {
+  if (!validPHPoint(point)) return previous;
+  const ok = previous && validPHPoint(previous.last) && validPHDays(previous.days);
+  const days = ok ? previous.days.filter((d) => d[0] >= Math.floor(point.ts / DAY) * DAY - PH_DAYS * DAY).map((d) => [...d]) : [];
+  const last = ok ? previous.last : null, dt = last ? point.ts - last.ts : 0;
+  if (last && dt <= 0) return previous;
+  if (last && dt <= MAX_GAP && point.blocks >= last.blocks) {
+    const difficulty = (last.difficulty + point.difficulty) / 2;
+    const accepted = (last.diffRate + point.diffRate) / 2 * dt / difficulty;
+    const shown = (last.display + point.display) / 2 * dt / (difficulty * 2 ** 48);
+    const blocks = point.blocks - last.blocks;
+    if (blocks <= Math.max(5, 10 * Math.max(accepted, shown)) && finite(accepted) && finite(shown)) {
+      const day = Math.floor(point.ts / DAY) * DAY;
+      if (days.at(-1)?.[0] !== day) days.push([day, 0, 0, 0, 0]);
+      const d = days.at(-1);
+      d[1] += dt; d[2] += blocks; d[3] += accepted; d[4] += shown;
+    }
+  }
+  return { last: { ts: point.ts, blocks: point.blocks, diffRate: point.diffRate, display: point.display, difficulty: point.difficulty }, days };
+}
+
+/// PearlHash's row (its blocks: our node's count by its payout address, chainstats.js) and the network difficulty from
+/// the snapshot, its own rate and display from `/api/stats` (the snapshot's own read, else asked again).
+async function recordPearlHash(stored, snapshot, fetchJSON) {
+  const row = snapshot.rows.find((r) => r.id === PEARLHASH && !r.solo);
+  const difficulty = snapshot.network?.difficulty;
+  if (!row || !Number.isSafeInteger(row.lifetimeBlocks) || !finite(difficulty) || difficulty <= 0) return null;
+  let o;
+  try { o = await fetchJSON(PEARLHASH_STATS, "PearlHash"); } catch { return null; }
+  const point = { ts: snapshot.ts, blocks: row.lifetimeBlocks, diffRate: amount(o?.hashrate_diff_5m), display: amount(o?.hashrate), difficulty };
+  const previous = stored.get(PH_KEY), next = extendPearlHashWork(previous, point);
+  return next !== previous ? next : null;
+}
+
+// ── Peryn: its own accepted-share totals by hour and by UTC day, for its luck ───────────────
+// Peryn publishes no per-block effort (/api/v1/blocks: height, time, reward, status). Its hashrate is, by its own
+// stated formula, its accepted share difficulty × 2^64 / 0xffff per second: the work its shares did, in the unit our
+// display of it uses. /api/pool/live (the overview's own read of it) gives that per hour (`hourly`, the last 25, the
+// current one over the time it has run) and per UTC day (`history`, 14 days, today so far), and its blocks by status
+// (`blocks.byStatus`; `blocks.found` leaves the orphaned ones out). Checked 2026-12-07: the last 25 hours' totals agree
+// with its usefulWork.last24h. Those totals stand in for Σ effort in the PPLNS estimate (perynPPLNSMeasurement), the
+// way the other pools' block lists do; its block counters give its own orphan rate (perynOrphanWindow).
+export const PERYN_POOL = "https://peryn.ai/";
+export const PERYN_STATS = "https://app.peryn.ai/api/pool/live";
+const PERYN_KEY = "public:peryn-work:v1", PERYN_HOUR = 3600;
+const PERYN_MAX = { hours: EFFORT_KEEP / PERYN_HOUR + 2, days: EFFORT_KEEP / DAY + 2, counts: EFFORT_KEEP / CHAIN_STEP + 2 };
+/// [start, end, mean H/s over it]: one per hour or UTC day, `end` short of the period's while it was still running.
+const validSpans = (list, unit, max) => Array.isArray(list) && list.length <= max && list.every((s, i) => Array.isArray(s) &&
+  s.length === 3 && Number.isSafeInteger(s[0]) && s[0] > 0 && s[0] % unit === 0 && Number.isSafeInteger(s[1]) &&
+  s[1] > s[0] && s[1] <= s[0] + unit && finite(s[2]) && s[2] >= 0 && (!i || s[0] >= list[i - 1][1]));
+/// [time, its blocks (orphaned ones included), orphaned]: an hour apart, and the latest.
+const validCounts = (list) => Array.isArray(list) && list.length <= PERYN_MAX.counts && list.every((c, i) => Array.isArray(c) &&
+  c.length === 3 && c.every(Number.isSafeInteger) && c[0] > 0 && c[2] >= 0 && c[2] <= c[1] &&
+  (!i || c[0] > list[i - 1][0] && c[1] >= list[i - 1][1] && c[2] >= list[i - 1][2]));
+const validPerynWork = (r) => !!r && r.v === 1 && validSpans(r.hours, PERYN_HOUR, PERYN_MAX.hours) &&
+  validSpans(r.days, DAY, PERYN_MAX.days) && validCounts(r.counts);
+
+/// Its `hourly` or `history` entries as spans, or null when one cannot be read.
+function perynSpans(list, field, unit, generated) {
+  if (!Array.isArray(list)) return null;
+  const out = [];
+  for (const e of list) {
+    const ms = typeof e?.[field] === "string" ? Date.parse(e[field]) : NaN, start = ms / 1000, rate = amount(e?.hashrate);
+    if (!Number.isSafeInteger(start) || start <= 0 || start % unit || rate == null) return null;
+    const end = Math.min(start + unit, generated);
+    if (end > start) out.push([start, end, rate]);
+  }
+  return out.sort((a, b) => a[0] - b[0]);
+}
+/// A period read again replaces the one stored when it has run at least as long.
+function mergeSpans(stored, fresh, from) {
+  const byStart = new Map(stored.map((s) => [s[0], s]));
+  for (const s of fresh) if (!byStart.has(s[0]) || s[1] >= byStart.get(s[0])[1]) byStart.set(s[0], s);
+  return [...byStart.values()].filter((s) => s[1] > from).sort((a, b) => a[0] - b[0]);
+}
+
+/// Adds one /api/pool/live reply (`o`) read at `t`. A reply that is not fresh, or a part of it that cannot be read,
+/// leaves what is stored; a block counter that went back starts the counters again.
+export function extendPerynWork(previous, o, t = now()) {
+  const generated = Math.floor(Date.parse(o?.generatedAt) / 1000);
+  if (!Number.isSafeInteger(generated) || generated > t + 60 || generated < t - 1800) return previous;
+  const ok = validPerynWork(previous) ? previous : { v: 1, hours: [], days: [], counts: [] }, from = t - EFFORT_KEEP;
+  const hours = perynSpans(o?.hourly, "hour", PERYN_HOUR, generated), days = perynSpans(o?.history, "day", DAY, generated);
+  let counts = ok.counts.filter((c) => c[0] > from);
+  const status = o?.blocks?.byStatus, n = (k) => status?.[k] ?? 0;
+  const read = ["submitted", "pending", "mature", "orphaned"].map(n);
+  if (status && typeof status === "object" && read.every((v) => Number.isSafeInteger(v) && v >= 0)) {
+    const point = [generated, read.reduce((a, b) => a + b, 0), n("orphaned")], last = counts.at(-1);
+    if (!last || point[0] > last[0]) {
+      if (last && (point[1] < last[1] || point[2] < last[2])) counts = [];
+      // Hourly points, and the latest: a newer one replaces a latest under an hour past the point before it.
+      else if (counts.length >= 2 && last[0] - counts.at(-2)[0] < CHAIN_STEP) counts.pop();
+      counts.push(point);
+    }
+  }
+  const next = { v: 1, hours: mergeSpans(ok.hours, hours || [], from), days: mergeSpans(ok.days, days || [], from), counts };
+  return validPerynWork(next) ? next : previous;
+}
+
+/// Peryn's own orphan rate over the last week (at least a day of counters, MIN_ORPHAN_BLOCKS blocks), as orphanWindow's.
+export function perynOrphanWindow(record, t = now()) {
+  if (!validPerynWork(record) || !record.counts.length) return null;
+  const last = record.counts.at(-1), first = record.counts.find((c) => c[0] >= t - FEE_SPAN);
+  if (last[0] > t + 60 || last[0] < t - 1800 || !first) return null;
+  const o = { start: first[0], end: last[0], blocks: last[1] - first[1], orphans: last[2] - first[2], source: "pool" };
+  return validOrphans(o, t) ? o : null;
+}
+
+/// Peryn's work over (a, b], from its hourly totals and, where they do not reach, its daily ones: the seconds they cover
+/// and the PH·days they hold (our history's unit of work).
+function perynWork(record, a, b) {
+  let seconds = 0, hashes = 0, gaps = [[a, b]];
+  for (const spans of [record.hours, record.days]) {
+    const left = [];
+    for (const [lo0, hi0] of gaps) {
+      let cursor = lo0;
+      for (const [s, e, rate] of spans) {
+        if (s >= hi0) break;
+        if (e <= cursor) continue;
+        const lo = Math.max(cursor, s), hi = Math.min(hi0, e);
+        if (lo > cursor) left.push([cursor, lo]);
+        seconds += hi - lo; hashes += rate * (hi - lo); cursor = hi;
+      }
+      if (cursor < hi0) left.push([cursor, hi0]);
+    }
+    gaps = left;
+  }
+  return { seconds, work: hashes / 1e15 / DAY };
+}
+
+/// pplnsMeasurement for Peryn: its own share totals take the place of Σ effort. In each segment they count at the
+/// segment's chain rate (the blocks its display expected per PH·day); where they do not reach, the display stands in,
+/// as it does for a round still open, and most of the observed time must be theirs. Its orphans are the rate the
+/// summary serves (`orphans`: its own counters' or our node's, the higher) applied to the blocks the chain credited.
+export function perynPPLNSMeasurement(history, record, orphans, t = now()) {
+  if (!validHistory(history) || !validPerynWork(record) || !validOrphans(orphans, t) || orphans.orphans >= orphans.blocks) return null;
+  const end = history.last.ts, segments = history.segments.filter((s) => s.end > end - FEE_SPAN);
+  if (!segments.length) return null;
+  const start = segments[0].start;
+  const sum = (field) => segments.reduce((total, s) => total + s[field], 0);
+  const covered = segments.reduce((total, s) => total + s.end - s.start, 0);
+  if (covered < MIN_WINDOW || end - start > FEE_SPAN + 3600 || end > t + 60 || end < t - 1800) return null;
+  const fee = history.last.fee, reward = history.last.reward;
+  const gross = segments.reduce((total, s) => total + (s.grossPRL ?? (fee < 100 ? s.netPRL / (1 - fee / 100) : NaN)), 0);
+  const netPRL = gross * (1 - fee / 100), expectedPRL = sum("expectedPRL");
+  if (!finite(netPRL) || !finite(expectedPRL) || expectedPRL <= 0) return null;
+  const expectedBlocks = segments.reduce((total, s) => total + segExpectedBlocks(s, reward), 0);
+  if (!(expectedBlocks >= MIN_PPLNS_BLOCKS)) return null;
+  let work = 0, own = 0;
+  for (const s of segments) {
+    const shown = segExpectedBlocks(s, reward), span = s.end - s.start, its = perynWork(record, s.start, s.end);
+    if (finite(s.work) && s.work > 0 && its.seconds > 0) {
+      work += shown * (1 - its.seconds / span) + shown * its.work / s.work;
+      own += its.seconds;
+    } else work += shown;
+  }
+  if (own < covered * COVERAGE || !(work > 0)) return null;
+  const chainBlocks = sum("blocks");
+  const lost = Math.round(chainBlocks * orphans.orphans / (orphans.blocks - orphans.orphans)), poolBlocks = chainBlocks + lost;
+  if (!chainBlocks) return null;
+  // As pplnsMeasurement's: luck out by its mean work per block, capped at its fee and orphans.
+  const rawRatio = netPRL / expectedPRL * work / poolBlocks;
+  const cap = (1 - fee / 100) * chainBlocks / poolBlocks;
+  const ratio = Math.min(rawRatio, cap), capped = rawRatio > cap;
+  if (!finite(ratio)) return null;
+  return { id: history.id, pool: history.pool, scheme: "PPLNS", start, end, netPRL, expectedPRL, expectedBlocks,
+    poolBlocks, orphans: lost, work, luck: poolBlocks / work, ratio, rawRatio, capped, feePercent: fee,
+    estimated: true, sampleCount: sum("samples"), blocksSample: chainBlocks, covered, theoryBasis: "pool_effort" };
+}
+
 const estimatedRows = (rows) => rows.filter((r) => costEstimated(r, sharedPayout(r)) && Object.hasOwn(EFFORT_SOURCES, r.id));
 async function histories(db, rows) {
   const keys = [...new Set([...rows.filter(sharedPayout).map((r) => key(r.id)), ...estimatedRows(rows).map((r) => effortKey(r.id)),
-    CHAIN_KEY])];
+    ...(rows.some((r) => r.id === PEARLHASH) ? [PH_KEY] : []), ...(rows.some((r) => r.id === PERYN_POOL) ? [PERYN_KEY] : []), CHAIN_KEY])];
   if (!keys.length) return new Map();
   const { results } = await db.prepare(`SELECT k,v FROM kv WHERE k IN (${keys.map(() => "?").join(",")})`).bind(...keys).all();
   return new Map(results.flatMap(({ k, v }) => { try { return [[k, JSON.parse(v)]]; } catch { return []; } }));
@@ -570,9 +880,10 @@ async function histories(db, rows) {
 // every five minutes for nothing costs D1 writes.
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /// `fetchJSON(url, budget)` reads a pool's block list; without it the stored lists are used as they are.
-/// `prefetched` (url → parsed body) holds pages the snapshot itself just read — the explorer's
-/// /api/public, HeroMiners' /api/stats — used as they are instead of asking those pools again.
-export async function recordPPLNSSnapshot(db, snapshot, fetchJSON = null, prefetched = null) {
+/// `prefetched` (url → parsed body) holds pages the snapshot itself just read — our node's blocks,
+/// HeroMiners' /api/stats — used as they are instead of asking again. `claims` (row id → heights) are
+/// the blocks other pools' own replies in the snapshot list, for learnOwners.
+export async function recordPPLNSSnapshot(db, snapshot, fetchJSON = null, prefetched = null, claims = {}, carried = null) {
   if (snapshot.stale) return;
   if (fetchJSON && prefetched) {
     const fetchUpstream = fetchJSON;
@@ -581,39 +892,61 @@ export async function recordPPLNSSnapshot(db, snapshot, fetchJSON = null, prefet
   }
   const stored = await histories(db, snapshot.rows), writes = [], summary = [];
   const ids = [...new Set(estimatedRows(snapshot.rows).map((r) => r.id))];
-  // The block lists, the explorer's orphans and our node's blocks do not depend on each other:
-  // asked for together, the snapshot's first reader waits for the slowest, not for all in turn.
-  const [efforts, lop, node] = await Promise.all([
+  // The block lists, PearlHash's rate and our node's blocks do not depend on each other: asked for
+  // together, the snapshot's first reader waits for the slowest, not for all in turn.
+  const [efforts, pearlhash, node, perynLive] = await Promise.all([
     fetchJSON ? refreshEfforts(stored, ids, snapshot.ts, fetchJSON)
       : new Map(ids.map((id) => [id, validEffort(stored.get(effortKey(id))) ? stored.get(effortKey(id)) : null])),
-    fetchJSON ? Promise.resolve().then(() => fetchJSON("https://lordofpearls.xyz/api/public", "overview-lop")).catch(() => null) : null,
+    fetchJSON ? recordPearlHash(stored, snapshot, fetchJSON) : null,
     fetchJSON ? Promise.resolve().then(() => fetchJSON(NODE_BLOCKS, "overview-node")).catch(() => null) : null,
+    fetchJSON && snapshot.rows.some((r) => r.id === PERYN_POOL) ? Promise.resolve().then(() => fetchJSON(PERYN_STATS, "Peryn")).catch(() => null) : null,
   ]);
-  const recent = lop?.orphans?.recent ?? null;
+  if (pearlhash) writes.push(db.prepare("INSERT OR REPLACE INTO kv(k,v,ts) VALUES(?,?,?)").bind(PH_KEY, JSON.stringify(pearlhash), snapshot.ts));
+  let perynRecord = stored.get(PERYN_KEY);
+  if (perynLive) {
+    const next = extendPerynWork(perynRecord, perynLive, snapshot.ts);
+    if (next !== perynRecord && !same(next, perynRecord)) {
+      perynRecord = next;
+      writes.push(db.prepare("INSERT OR REPLACE INTO kv(k,v,ts) VALUES(?,?,?)").bind(PERYN_KEY, JSON.stringify(next), snapshot.ts));
+    }
+  }
+  // The explorer's orphan list is no longer read (2026-11-18): the record keeps its counters and owners.
+  const recent = null;
   for (const [id, effort] of efforts) if (effort && !same(effort, stored.get(effortKey(id))))
     writes.push(db.prepare("INSERT OR REPLACE INTO kv(k,v,ts) VALUES(?,?,?)").bind(effortKey(id), JSON.stringify(effort), snapshot.ts));
   let chain = validChain(stored.get(CHAIN_KEY)) ? stored.get(CHAIN_KEY) : null;
   if (fetchJSON) {
     const extended = extendChainOrphans(chain, recent, snapshot.rows, snapshot.ts, (id, row) => counterSeed(stored.get(key(id)), row, snapshot.ts));
-    const next = extended && { ...extended, owners: addressOwners(chain?.owners, lop, snapshot.rows) };
+    const listed = { ...claims };
+    for (const [id, effort] of efforts) if (effort) listed[id] = [...(listed[id] || []), ...effort.blocks.filter((b) => b[3] === 0).map((b) => b[0])];
+    const next = extended && { ...extended, owners: learnOwners(addressOwners(chain?.owners, null, snapshot.rows), node, listed, snapshot.ts) };
     if (next && !same(next, chain)) { chain = next; writes.push(db.prepare("INSERT OR REPLACE INTO kv(k,v,ts) VALUES(?,?,?)").bind(CHAIN_KEY, JSON.stringify(chain), snapshot.ts)); }
   }
-  const orphanRate = (row) => worseOrphans(efforts.get(row.id) ? orphanWindow(efforts.get(row.id), snapshot.ts) : null,
+  const orphanRate = (row) => worseOrphans(efforts.get(row.id) ? orphanWindow(efforts.get(row.id), snapshot.ts)
+    : row.id === PERYN_POOL ? perynOrphanWindow(perynRecord, snapshot.ts) : null,
     chain && !row.solo ? nodeOrphanWindow(node, chain, row.id, snapshot.ts) : null);
   const summarized = new Set();
   for (const row of snapshot.rows) {
-    const point = pplnsPoint(snapshot, row);
-    if (!point) continue;
-    const previous = stored.get(key(row.id)), next = extendPPLNSHistory(previous, row.id, row.name, point);
-    if (next !== previous) writes.push(db.prepare("INSERT OR REPLACE INTO kv(k,v,ts) VALUES(?,?,?)")
+    const previous = stored.get(key(row.id));
+    // A row whose hashrate was carried forward from an older hourly mean when its API failed
+    // must not extend its work history (leave a clean gap instead), while still keeping its
+    // existing luck / PPLNS / orphan summary in SUMMARY_KEY.
+    const point = carried?.has(row.id) ? null : pplnsPoint(snapshot, row);
+    if (!point && !validHistory(previous)) continue;
+    const span = Object.hasOwn(EFFORT_SOURCES, row.id) ? EFFORT_SOURCES[row.id].span ?? FEE_SPAN : FEE_SPAN;
+    const next = point ? extendPPLNSHistory(previous, row.id, row.name, point, Math.max(KEEP, span + DAY)) : previous;
+    if (point && next !== previous) writes.push(db.prepare("INSERT OR REPLACE INTO kv(k,v,ts) VALUES(?,?,?)")
       .bind(key(row.id), JSON.stringify(next), snapshot.ts));
     // Every shared contract gets luck windows; a cost estimate only where `costEstimated` says so
-    // and the pool publishes its blocks' effort. The measurement keeps scheme "PPLNS": it names the
-    // kind of estimate, not the pool's contract.
-    const effort = efforts.get(row.id);
+    // and the pool publishes its blocks' effort (PearlHash: its share record; Peryn: its share totals). The
+    // measurement keeps scheme "PPLNS": it names the kind of estimate, not the pool's contract.
+    const effort = row.id === PEARLHASH ? pearlhash ?? stored.get(PH_KEY) : efforts.get(row.id), orphans = orphanRate(row);
     const pplns = row.id === HERO ? rollingShareMeasurement(effort, sharedPayout(row)?.fee, snapshot.ts)
-      : costEstimated(row, sharedPayout(row)) ? pplnsMeasurement(next, snapshot.ts, effort) : null;
-    summary.push({ id: row.id, pool: row.name, luck: luckWindows(next, snapshot.ts), pplns, orphans: orphanRate(row) });
+      : row.id === PEARLHASH ? rollingPearlHashMeasurement(effort, sharedPayout(row)?.fee, snapshot.ts)
+      : !costEstimated(row, sharedPayout(row)) ? null
+      : row.id === PERYN_POOL ? perynPPLNSMeasurement(next, perynRecord, orphans, snapshot.ts)
+      : pplnsMeasurement(next, snapshot.ts, effort, span);
+    summary.push({ id: row.id, pool: row.name, luck: luckWindows(next, snapshot.ts), pplns, orphans });
     summarized.add(row.id);
   }
   // Pools with no shared contract (PPS) still get the chain's orphan rate.
@@ -625,6 +958,14 @@ export async function recordPPLNSSnapshot(db, snapshot, fetchJSON = null, prefet
   if (summary.length) writes.push(db.prepare("INSERT OR REPLACE INTO kv(k,v,ts) VALUES(?,?,?)")
     .bind(SUMMARY_KEY, JSON.stringify({ ts: snapshot.ts, rows: summary }), snapshot.ts));
   if (writes.length) await db.batch(writes);
+}
+
+/// Which pool each payout address belongs to (address → row id), as the chain record keeps it; {} without one.
+export async function readOwners(db) {
+  try {
+    const o = JSON.parse((await db.prepare("SELECT v FROM kv WHERE k=?").bind(CHAIN_KEY).first())?.v || "null");
+    return validChain(o) && o.owners ? o.owners : {};
+  } catch { return {}; }
 }
 
 /// The latest recorded windows and PPLNS estimates → { pplns: [measurement], luck: Map(id → { pool, windows }) }.
