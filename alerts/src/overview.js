@@ -116,7 +116,8 @@ const seconds = (v) => {
 export const LISTED_POOLS = [
   { name: "Kryptex", url: "https://prl.kryptex.network/", fee: 3, scheme: "PPS+" },
   { name: "Pearl Fortune", url: "https://pearlfortune.org/", fee: 2, scheme: "PPLNS" },
-  { name: "Lucky Pool", url: "https://pearl.luckypool.io/", fee: 1, scheme: "PROP" },
+  // PPS beside its PROP since 2026-12-24 (a miner logs in as `pps:<address>`), at the same fee.
+  { name: "Lucky Pool", url: "https://pearl.luckypool.io/", fee: 1, scheme: "PROP", ppsFee: 1 },
   { name: "Peryn", url: "https://peryn.ai/", fee: 1, scheme: "PPLNS" },
   { name: "HeroMiners", url: "https://pearl.herominers.com/", fee: 1, scheme: "PROP" },
   { name: "F2Pool", url: "https://www.f2pool.com/", fee: 1, scheme: "PPS" },
@@ -319,6 +320,7 @@ export function buildOverview(
       let hash = ceiling && r.hashrate > ceiling ? null : r.hashrate,
         fee = r.fee,
         payout = r.scheme,
+        sidePPSFee = r.ppsFee ?? null,
         hashFromPoolAPI = false,
         feeFromPoolAPI = r.feeFromPoolAPI === true;
       if (r.name === "HeroMiners" && hash == null) {
@@ -345,12 +347,15 @@ export function buildOverview(
         if (ownFee != null && ownFee >= 0 && ownFee <= 100) { fee = ownFee; feeFromPoolAPI = true; }
       }
       // Lucky Pool's own config names its payout and fee: "prop" and 1 on 2026-11-02 (its site shows "PROP"),
-      // while the pool table said PPLNS. A SOLO row keeps its own terms.
+      // while the pool table said PPLNS. A SOLO row keeps its own terms. PPS (2026-12-24) is not in the config: its
+      // site offers it on Pearl whenever paymentMode is "prop", at the config's one fee ("PROP / PPS" there), and
+      // reads "pps" as PPS alone.
       if (r.name === "Lucky Pool" && !solo && lucky?.config) {
         const own = typeof lucky.config.paymentMode === "string" ? lucky.config.paymentMode.trim().toUpperCase() : "";
         const ownFee = num(lucky.config.fee);
-        if (own === "PROP" || own === "PPLNS") payout = own;
+        if (own === "PROP" || own === "PPLNS" || own === "PPS") payout = own;
         if (ownFee != null && ownFee >= 0 && ownFee <= 100) { fee = ownFee; feeFromPoolAPI = true; }
+        if (payout === own) sidePPSFee = own === "PROP" ? fee : null;
       }
       // Peryn's own API names its scheme and fee, and is where its own row's hashrate comes from.
       const isPeryn = r.name === "Peryn" && !solo && !!perynData;
@@ -413,8 +418,8 @@ export function buildOverview(
       ] : [
         // Peryn's PPS+ (its default) beside its PPLNS, priced like PF's PPS.
         ...(isPeryn && !pps && perynData.ppsFee != null ? [payoutComparison("PPS+", perynData.ppsFee, theoretical, theoretical, true, false)] : []),
-        // Another pool's PPS beside its shared scheme (Pearlhash.io), the same way.
-        ...(!isPeryn && !pps && !solo && r.ppsFee != null ? [payoutComparison("PPS", r.ppsFee, theoretical, theoretical, true, false)] : []),
+        // Another pool's PPS beside its shared scheme (Pearlhash.io, Lucky Pool), the same way.
+        ...(!isPeryn && !pps && !solo && sidePPSFee != null ? [payoutComparison("PPS", sidePPSFee, theoretical, theoretical, true, false)] : []),
         payoutComparison(payout, fee, earnings, theoretical, pps || sample == null || sample < 20, solo),
       ];
       const bonus = !solo && Object.hasOwn(MERGE_BONUS, r.name) ? MERGE_BONUS[r.name] : null;

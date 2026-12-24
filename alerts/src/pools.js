@@ -41,6 +41,7 @@ export const jetskiName = (v) => {
 // Each pool: `url(addr)` (+ `headers`), `gone` — the HTTP statuses that mean "no
 // such miner here" — and `parse(json, now)` → { workers, partial? } | MISSING.
 // A worker is { name, online, last } — last = unix s of its last share, or null.
+// `pps(addr)`: a second account the pool keeps for the same address, answering as `url` does; the miner is both.
 // Kryptex's PRL API. prl-api.kryptex.network (used since 2026-09, when this host served a JS challenge) stopped
 // answering around 2026-12-04 18:30 UTC; the pool's own site now reads the same paths here, with no challenge.
 export const KRYPTEX_API = "https://pool.kryptex.com/prl/api";
@@ -63,6 +64,9 @@ export const SOURCES = {
   },
   "Lucky Pool": {
     url: (a) => `https://pearl.luckypool.io/api/stats_address?address=${a}`,
+    // Rigs that log in as `pps:<address>` (PPS, since 2026-12-24) are an account of their own: the plain address
+    // leaves them out, and answers 404 for a miner that is only on PPS.
+    pps: (a) => `https://pearl.luckypool.io/api/stats_address?address=pps:${a}`,
     gone: [404],
     parse(o, now) {
       if (!o.stats) return MISSING;
@@ -205,6 +209,7 @@ export const SOURCES = {
 export function statsRequests(pool, a) {
   const primary = SOURCES[pool].url(a), p = encodeURIComponent(a);
   switch (pool) {
+    case "Lucky Pool": return [primary, SOURCES[pool].pps(a)];
     case "Pearl Fortune": {
       const base = primary.replace(/\/connections$/, "");
       return [base, primary, `${base}/ledger`];
@@ -307,13 +312,25 @@ export async function readCapped(r, max) {
   return new TextDecoder().decode(buf);
 }
 
+/// The requests one fetchMiner makes of the pool, for the caller's cap.
+export const pollRequests = (pool) => (SOURCES[pool].pps ? 2 : 1);
 /// Ask the pool. → { ok: true, workers, partial } | { ok: true, missing: true }
 ///               | { ok: false, status, reason } — couldn't tell; never "offline".
 export async function fetchMiner(pool, addr, now) {
   const src = SOURCES[pool];
+  const own = await fetchAccount(pool, src.url(addr), now);
+  if (!own.ok || !src.pps) return own;
+  // One account unread says nothing about the rigs on it, so neither does the whole.
+  const pps = await fetchAccount(pool, src.pps(addr), now);
+  if (!pps.ok || own.missing) return pps;
+  if (pps.missing) return own;
+  return { ok: true, ...normalizeWorkers({ workers: [...own.workers, ...pps.workers], partial: own.partial || pps.partial }) };
+}
+async function fetchAccount(pool, url, now) {
+  const src = SOURCES[pool];
   let status = 0;
   try {
-    const r = await fetch(src.url(addr), {
+    const r = await fetch(url, {
       headers: { "user-agent": UA, accept: "application/json", ...(src.headers || {}) },
       redirect: "manual",
       signal: AbortSignal.timeout(TIMEOUT_MS),

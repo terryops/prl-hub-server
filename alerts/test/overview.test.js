@@ -298,14 +298,24 @@ test("comparison: Lucky Pool takes its payout and fee from its own config; SOLO 
   const row = (config, input = lucky()) => buildOverview([input], network, { lucky: { config, pool: {} } })[0];
   const prop = row({ paymentMode: "prop", fee: 1 });
   assert.deepEqual([prop.scheme, prop.fee, prop.feeFromPoolAPI, prop.pps], ["PROP", 1, true, false]);
-  assert.deepEqual([prop.payouts[0].scheme, prop.payouts[0].fee], ["PROP", 1]);
+  // PPS beside its PROP since 2026-12-24 (its site: "PROP / PPS" while paymentMode is "prop"), at the config's one fee.
+  const terms = (r) => r.payouts.map((p) => [p.scheme, p.fee, p.grossPerPH === r.theoreticalEarningsPerPH]);
+  assert.deepEqual(terms(prop), [["PPS", 1, true], ["PROP", 1, false]]);
+  assert.deepEqual(terms(row({ paymentMode: "prop", fee: 1.5 })), [["PPS", 1.5, true], ["PROP", 1.5, false]]);
+  assert.deepEqual(terms(row({ paymentMode: "prop" })), [["PPS", 2, true], ["PROP", 2, false]]);
+  const alone = row({ paymentMode: "pps", fee: 1 }, lucky("PROP", { ppsFee: 1 }));
+  assert.deepEqual([alone.scheme, alone.pps, terms(alone)], ["PPS", true, [["PPS", 1, true]]]);
+  assert.deepEqual(terms(row({ paymentMode: "pplns", fee: 1 }, lucky("PROP", { ppsFee: 1 }))), [["PPLNS", 1, false]]);
+  // Its reply failed: the listed terms, both schemes.
+  const listed = buildOverview([ownPoolRows({}, T0).find((r) => r.name === "Lucky Pool")], network)[0];
+  assert.deepEqual(listed.payouts.map((p) => [p.scheme, p.fee]), [["PPS", 1], ["PROP", 1]]);
   assert.deepEqual([row({ paymentMode: " PPLNS " }).scheme, row({ paymentMode: "pplns" }).fee], ["PPLNS", 2]);
   for (const config of [undefined, {}, { paymentMode: "", fee: "x" }, { paymentMode: 7, fee: -1 }, { paymentMode: "solo", fee: 101 }]) {
     const kept = row(config);
     assert.deepEqual([kept.scheme, kept.fee, kept.feeFromPoolAPI], ["PPLNS", 2, false]);
   }
   const solo = row({ paymentMode: "prop", fee: 1 }, lucky("SOLO", { url: "https://pearl.luckypool.io/solo" }));
-  assert.deepEqual([solo.scheme, solo.fee], ["SOLO", 2]);
+  assert.deepEqual([solo.scheme, solo.fee, solo.payouts.length], ["SOLO", 2, 1]);
   // HeroMiners' config is not read for Lucky Pool, nor Lucky Pool's for HeroMiners.
   assert.equal(buildOverview([lucky()], network, { hero: { config: { rewardScheme: "prop", fee: 0 }, pool: {} } })[0].scheme, "PPLNS");
 });

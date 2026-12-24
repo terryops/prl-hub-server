@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import * as H from "./helpers.js";
 import { installFetch, setNow, restoreNow, T0, tok, call, register, tick, makeChain, signJWS, proTx } from "./helpers.js";
-import { parseMiner, sanitizeTarget, POOLS, DELISTED, MAX_WORKERS, ANON } from "../src/pools.js";
+import { parseMiner, fetchMiner, sanitizeTarget, POOLS, DELISTED, MAX_WORKERS, ANON } from "../src/pools.js";
 import { fold, due, tell, unpack, sanitizeWatch, COOLDOWN, STEADY, RECHECK, AFTER, AGAIN } from "../src/watch.js";
 import { offlinePayloadFor, onlinePayloadFor, stillPayloadFor, fmtAgo, LANGS } from "../src/i18n.js";
 
@@ -27,6 +27,32 @@ const names = (r) => r.workers.map((w) => w.name);
 const plain = (o) => JSON.parse(JSON.stringify(o));
 
 // ── pools ────────────────────────────────────────────────────────────────────
+
+test("Lucky Pool: an address's PROP and PPS accounts are one miner; an unread one is never offline", async () => {
+  const addr = "prl1" + "a".repeat(40), t = 1798108300;
+  const rig = (name, ago) => ({ name, lastShare: String((t - ago) * 1000), hashrate: 1 });
+  const account = (...workers) => Response.json({ stats: { wallet: "x" }, workers });
+  const none = () => Response.json({ error: "Address not found" }, { status: 404 });
+  let asked = [];
+  const read = (prop, pps) => {
+    asked = [];
+    globalThis.fetch = async (url) => { asked.push(String(url)); return String(url).includes("address=pps:") ? pps() : prop(); };
+    return fetchMiner("Lucky Pool", addr, t);
+  };
+  // g0 moved to PPS an hour ago: its old PROP entry is stale, the miner is online.
+  const both = await read(() => account(rig("g0", 3600), rig("g1", 60)), () => account(rig("g0", 30)));
+  assert.deepEqual(both, { ok: true, partial: false,
+    workers: [{ name: "g0", online: true, last: t - 30 }, { name: "g1", online: true, last: t - 60 }] });
+  assert.deepEqual(asked, [`https://pearl.luckypool.io/api/stats_address?address=${addr}`, `https://pearl.luckypool.io/api/stats_address?address=pps:${addr}`]);
+  assert.deepEqual(names(await read(none, () => account(rig("p", 5)))), ["p"]);
+  assert.deepEqual(names(await read(() => account(rig("q", 5)), none)), ["q"]);
+  assert.deepEqual(await read(none, none), { ok: true, missing: true });
+  const limited = () => new Response("", { status: 429 });
+  for (const [prop, pps] of [[limited, () => account(rig("p", 5))], [() => account(rig("q", 5)), limited], [none, limited]]) {
+    const r = await read(prop, pps);
+    assert.deepEqual([r.ok, r.status], [false, 429]);
+  }
+});
 
 test("pools: the ten pools the app monitors, by the app's names", () => {
   assert.deepEqual([...POOLS].sort(), ["AlphaPool", "F2Pool", "HeroMiners", "Jetski", "Kryptex", "Lucky Pool", "Pearl Fortune", "PearlHash", "Pearlhash.io", "Peryn"]);
@@ -921,11 +947,13 @@ test("watch: each pool has its own cap per tick; the backlog just takes more tic
   await watch(env, tok(9), [K("k", { addr: addr(999) })]);
   await tick(env);
   const hosts = (from) => net.polls.slice(from).reduce((m, p) => (m[new URL(p.url).hostname] = (m[new URL(p.url).hostname] || 0) + 1, m), {});
+  // The cap is on requests: 80 miners at two each (their PROP and PPS accounts) take three ticks.
   assert.deepEqual(hosts(0), { "pearl.luckypool.io": 60, "pool.kryptex.com": 1 });
   await at(env, T0 + 60);
-  assert.deepEqual(hosts(61), { "pearl.luckypool.io": 20 });
+  assert.deepEqual(hosts(61), { "pearl.luckypool.io": 60 });
   await at(env, T0 + 120);
-  assert.equal(net.polls.length, 81);
+  assert.deepEqual(hosts(121), { "pearl.luckypool.io": 40 });
+  assert.equal(net.polls.length, 161);
 });
 
 test("watch: the pools are still checked on a tick that has no price", async () => {

@@ -329,6 +329,37 @@ test("iOS fixtures: pearlhub_stats_*.json are the replies parseStats makes from 
     assert.equal(readFileSync(url, "utf8"), reply, `${name}: run with UPDATE_FIXTURES=1`);
   }
 });
+test("Lucky Pool stats: the address's PROP and PPS accounts add up; one alone is enough, one unread is partial", async () => {
+  setNow(T0);
+  // A PPS account's reply on 2026-12-24 (stats, no rig connected at the time), with a rig in its workers.
+  const pps = { stats: { roundHashes: 314572800000, lastShare: "1798107322440", wallet: "pps_prl1", hashes: "4800000", hashrate: 2e12, paid: 1e8,
+    paymentEnabled: true, unlocked: 5e7, locked: 199488, hashrateAvg: { "24h": 248153665991, "6h": 992614663964, "1h": 5955687983786 } },
+    workers: [{ name: "g0", lastShare: String((T0 - 30) * 1000), hashrate: 2e12, hashrateAvg: { "1h": 5e12, "24h": 2e11 } }],
+    rewards: [{ height: null, hash: null, timestamp: 1798108200018, minerReward: 199488 }] };
+  const prop = { stats: { hashrate: 1e12, paid: "300000000", unlocked: 0, locked: 1e8, hashrateAvg: { "1h": 1e12, "24h": 3e12 } },
+    workers: [{ name: "g0", lastShare: String((T0 - 7200) * 1000), hashrate: 0, hashrateAvg: { "1h": 0, "24h": 1e12 } },
+      { name: "g1", lastShare: String((T0 - 60) * 1000), hashrate: 1e12, hashrateAvg: { "1h": 1e12, "24h": 2e12 } }] };
+  let char = 0;
+  const read = async (propReply, ppsReply) => {
+    globalThis.fetch = async (url) => (String(url).includes("address=pps:") ? ppsReply : propReply)();
+    // Each case its own address: a reply is cached by it.
+    return call(makeEnv(), "POST", "/v1/pool/stats", { pool: "Lucky Pool", addr: "prl1" + "qwertyup"[char++].repeat(40) });
+  };
+  const ok = (o) => () => Response.json(o), none = () => Response.json({ error: "Address not found" }, { status: 404 }), down = () => new Response("", { status: 429 });
+  const both = (await read(ok(prop), ok(pps))).body;
+  assert.deepEqual([both.rates, both.pending, both.paid, both.pendingKind, both.partial],
+    [{ live: 3e12, hour: 1e12 + 5955687983786, day: 3e12 + 248153665991 }, 1.50199488, 4, "withdrawableAndUnconfirmed", false]);
+  assert.deepEqual(both.workers, [{ name: "g0", online: true, last: T0 - 30, rates: { live: 2e12, hour: 5e12, day: 1.2e12 } },
+    { name: "g1", online: true, last: T0 - 60, rates: { live: 1e12, hour: 1e12, day: 2e12 } }]);
+  const only = (await read(none, ok(pps))).body;
+  assert.deepEqual([only.pending, only.paid, only.partial, only.workers.map((w) => w.name)], [0.50199488, 1, false, ["g0"]]);
+  const plain = (await read(ok(prop), none)).body;
+  assert.deepEqual([plain.pending, plain.paid, plain.partial, plain.workers.length], [1, 3, false, 2]);
+  assert.deepEqual(((r) => [r.pending, r.partial])((await read(ok(prop), down)).body), [1, true]);
+  assert.equal((await read(none, none)).body.missing, true);
+  assert.equal((await read(none, down)).status, 502);
+  assert.equal((await read(down, ok(pps))).status, 502);
+});
 test("web data: validation, 502, 404 missing and per-IP shared read limit", async () => {
   const env = makeEnv();
   setNow(T0);

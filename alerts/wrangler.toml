@@ -7,6 +7,7 @@
 #   npx wrangler secret put INGEST_TOKEN    # bearer token of POST /v1/ingest/safetrade
 #   npx wrangler secret put ASN_SECRET      # path secret of the App Store Server Notifications URL
 #                                           #   https://prl.tools.video/v1/asn/<ASN_SECRET> (both prod + sandbox, V2)
+#   npx wrangler secret put XAI_API_KEY     # optional: xAI API key for automated X (@prlnet) news via x_search in /v1/news
 # Schema changes after the first setup live in migrations/ (tracked, so re-running is a no-op):
 #   npx wrangler d1 migrations apply prl-alerts --remote
 # Deploy:  npm run deploy  (applies pending migrations FIRST — the worker reads the

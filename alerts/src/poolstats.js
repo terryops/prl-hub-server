@@ -74,17 +74,22 @@ export function parseStats(pool, replies, t = now()) {
     s.workers = withRates(rows(o.workers), (w) => ({ live: rateText(w.hashrate_live), hour: rateText(w.hashrate_1h), day: rateText(w.hashrate) }));
 
   } else if (pool === "Lucky Pool") {
-    if (!o.stats) return { missing: true };
-    const st = o.stats;
+    // The address's PROP and PPS accounts (pools.js), as one miner: each has its own rigs, balance and payments.
+    const accounts = [o, extra].filter((a) => a?.stats);
+    if (!accounts.length) return { missing: true };
+    const total = (read) => sum(accounts, (a) => n(read(a.stats)));
     s.rates = {
-      live: n(st.hashrate),
-      hour: n(st.hashrateAvg?.["1h"]),
-      day: n(st.hashrateAvg?.["24h"]),
+      live: total((st) => st.hashrate),
+      hour: total((st) => st.hashrateAvg?.["1h"]),
+      day: total((st) => st.hashrateAvg?.["24h"]),
     };
-    s.pending = (n(st.unlocked) + n(st.locked)) / 1e8;
-    s.paid = n(st.paid) / 1e8;
+    s.pending = (total((st) => st.unlocked) + total((st) => st.locked)) / 1e8;
+    s.paid = total((st) => st.paid) / 1e8;
     s.pendingKind = "withdrawableAndUnconfirmed";
-    s.workers = withRates(rows(o.workers), (w) => ({ live: n(w.hashrate), hour: n(w.hashrateAvg?.["1h"]), day: n(w.hashrateAvg?.["24h"]) }));
+    s.workers = accounts.flatMap((a) => SOURCES[pool].parse(a, t).workers.map((w, i) => {
+      const raw = rows(a.workers)[i];
+      return { ...w, rates: { live: n(raw.hashrate), hour: n(raw.hashrateAvg?.["1h"]), day: n(raw.hashrateAvg?.["24h"]) } };
+    }));
 
   } else if (pool === "HeroMiners") {
     const st = o.stats || {};
@@ -270,7 +275,7 @@ export async function poolStats(env, body, ctx, ip = "?") {
               signal: AbortSignal.timeout(STATS_TIMEOUT_MS),
             });
             if (
-              i === 0 &&
+              (i === 0 || SOURCES[pool].pps) &&
               (SOURCES[pool].gone || []).includes(r.status)
             )
               return { missing: true };
@@ -282,7 +287,8 @@ export async function poolStats(env, body, ctx, ip = "?") {
         // 数据源掉线提醒 (health.js): did the pool answer for this miner?
         await noteHealth(env.DB, [[`miner:${pool}`, replies[0].status === "fulfilled", replies[0].reason]], t);
         if (replies[0].status === "rejected") throw new Error("upstream");
-        if (replies[0].value.missing) return { ok: true, missing: true };
+        // Missing only if every account of the address is (Lucky Pool keeps two; the other pools' second reads are extras).
+        if ((SOURCES[pool].pps ? replies : replies.slice(0, 1)).every((r) => r.value?.missing)) return { ok: true, missing: true };
         const partial = replies.some((r) => r.status === "rejected");
         const s = parseStats(
           pool,

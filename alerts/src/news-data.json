@@ -1,0 +1,371 @@
+{
+  "milestones": [
+    {
+      "id": "lockup-2026-11",
+      "kind": "lockup",
+      "badge": {
+        "zh": "官方锁仓承诺",
+        "en": "Official Lockup Pledge"
+      },
+      "noteTag": {
+        "zh": "自愿声明",
+        "en": "Self-reported"
+      },
+      "title": {
+        "zh": "Pearl Research & 团队锁仓",
+        "en": "Pearl Research & Team Lockup"
+      },
+      "summary": {
+        "zh": "承诺锁仓至少 50% 持仓，为期 6 个月（预计 2027-05-09 解锁）",
+        "en": "At least 50% of Pearl Research & team holdings locked for 6 months (through May 9, 2027)."
+      },
+      "startDate": "2026-11-09",
+      "endDate": "2027-05-09",
+      "url": "https://pearlresearch.ai/network#faq-holdings",
+      "source": "pearlresearch.ai",
+      "lockup": {
+        "disclosedDate": "2026-11-09",
+        "totalHoldings": "~98M PEARL (4.6%)",
+        "companyHoldings": "~72M PEARL",
+        "shareholderHoldings": "~26M PEARL",
+        "lockedRatio": "≥ 50%",
+        "durationMonths": 6,
+        "quote": "Pearl Research and its team will lock at least 50% of their PEARL holdings for six months from Nov 9th, 2026.",
+        "verifiedOnChain": false,
+        "disclaimer": {
+          "zh": "该锁仓为 Pearl Research 官网自愿披露的承诺，目前未公开链上时间锁地址或合约验证。官网同时说明：锁仓承诺覆盖团队持仓的「至少 50%」，未对剩余部分或独立第三方大户（Other Holders）作锁仓约束；Pearl 无预挖与传统 VC 悬崖解锁，日常新增来自挖矿释放（注意勿与 Solana 链上同名代币 Perle / $PRL 的解锁日程混淆）。",
+          "en": "Voluntary disclosure on Pearl Research's website with no published on-chain timelock address. Per the FAQ, the pledge covers at least 50% of team holdings and does not bind independent third-party holders ('Other Holders'). Pearl has no premine or VC cliff unlocks—supply grows continuously via mining (not to be confused with Solana token Perle / $PRL unlocks)."
+        }
+      }
+    },
+    {
+      "id": "fp8-testnet",
+      "kind": "milestone",
+      "badge": {
+        "zh": "FP8 升级",
+        "en": "FP8 Upgrade"
+      },
+      "noteTag": {
+        "zh": "主网待定",
+        "en": "Mainnet TBA"
+      },
+      "title": {
+        "zh": "FP8 已在测试网启用",
+        "en": "FP8 Live on Testnets"
+      },
+      "summary": {
+        "zh": "已在 testnet / testnet2 激活且共识代码已合并主分支（PR #528）；团队 11 月 18 日预计 4–8 周上主网，目前主网激活块高尚未设定。",
+        "en": "Live on testnet & testnet2 with consensus merged to master (PR #528); team forecast 4–8 weeks from Nov 18, mainnet fork height TBA."
+      },
+      "url": "https://github.com/pearl-research-labs/pearl/releases/tag/v1.6.2",
+      "source": "GitHub · pearl-research-labs/pearl"
+    }
+  ],
+  "items": [
+    {
+      "id": "gh:v1.6.3",
+      "category": "release",
+      "date": "2026-12-16",
+      "ts": 1797437369,
+      "title": {
+        "zh": "Pearl 节点发布 Release v1.6.3",
+        "en": "Pearl Node Release v1.6.3"
+      },
+      "summary": {
+        "zh": "官方核心仓库 pearl-research-labs/pearl 发布 v1.6.3 维护版本，提升节点运行稳定性。",
+        "en": "Official pearl-research-labs/pearl repository published maintenance release v1.6.3."
+      },
+      "source": "GitHub · pearl-research-labs/pearl",
+      "url": "https://github.com/pearl-research-labs/pearl/releases/tag/v1.6.3"
+    },
+    {
+      "id": "market:onchain-cluster-2026-12",
+      "category": "market",
+      "date": "2026-12-15",
+      "ts": 1797292800,
+      "title": {
+        "zh": "链上观测：早期挖矿集群 11–12 月大额异动引发锁仓讨论",
+        "en": "On-Chain Watch: Early Mining Cluster Transfers Spark Lockup Debate"
+      },
+      "summary": {
+        "zh": "链上分析账号 BlockPinned 追踪到一组早期挖矿地址集群（曾被外部标注为疑似团队相关，但归属未证实）于 11 月 11–13 日转出约 4,408 万 PEARL、12 月 7–15 日再次归集约 3,232 万 PEARL。分析作者明确指出：转账不能证明出售或违反锁仓承诺，因官方未公开锁仓地址，链上暂无法核验。",
+        "en": "On-chain researcher BlockPinned tracked an early mining cluster (externally labeled as potentially team-linked, attribution unconfirmed) moving ~44.08M PEARL on Nov 11–13 and consolidating ~32.32M PEARL on Dec 7–15. BlockPinned stressed transfers alone do not prove sales or lockup breaches, as no lockup addresses are published on-chain."
+      },
+      "source": "X · @blockpinned",
+      "url": "https://x.com/blockpinned/status/2133116749721821322"
+    },
+    {
+      "id": "gh:v1.6.2",
+      "category": "fp8",
+      "date": "2026-12-10",
+      "ts": 1796921950,
+      "title": {
+        "zh": "Release v1.6.2 — 测试网正式启用 FP8 支持",
+        "en": "Release v1.6.2 — FP8 on Testnets"
+      },
+      "summary": {
+        "zh": "在测试网引入 FP8 矩阵乘法支持，降低 AI 推理工作负载的显存占用，为后续主网升级做准备。",
+        "en": "Enables FP8 matrix multiplication on Pearl testnets to reduce VRAM overhead for AI inference workloads."
+      },
+      "source": "GitHub · pearl-research-labs/pearl",
+      "url": "https://github.com/pearl-research-labs/pearl/releases/tag/v1.6.2"
+    },
+    {
+      "id": "partner:google-cloud-2026-12",
+      "category": "official",
+      "date": "2026-12-09",
+      "ts": 1796774400,
+      "title": {
+        "zh": "Google Cloud 发布 Pearl Research Labs 客户案例",
+        "en": "Google Cloud Publishes Pearl Research Labs Case Study"
+      },
+      "summary": {
+        "zh": "Google Cloud 公布客户案例：Pearl 基于 GKE 混合调度 NVIDIA Hopper、Blackwell 及消费级 GPU 运行推理平台与节点，首单试点称成本降低超 30%，并正探索 Cloud TPU 集成。",
+        "en": "Google Cloud featured Pearl Research Labs running its inference platform and blockchain infrastructure on GKE across NVIDIA Hopper, Blackwell, and consumer GPUs, citing 30%+ pilot cost savings and ongoing Cloud TPU integration."
+      },
+      "source": "Google Cloud",
+      "url": "https://cloud.google.com/customers/pearl"
+    },
+    {
+      "id": "market:mica-whitepaper-2026-12",
+      "category": "market",
+      "date": "2026-12-04",
+      "ts": 1796342400,
+      "title": {
+        "zh": "MiCA Crypto Alliance 发布 PRL 欧盟 MiCA 白皮书",
+        "en": "MiCA Crypto Alliance Releases PRL MiCA White Paper"
+      },
+      "summary": {
+        "zh": "第三方合规机构 MiCA Crypto Alliance 发布 PRL 欧盟 MiCA 白皮书并向马耳他 MFSA 备案，用于支持 PRL 在欧盟合规交易平台的准入。",
+        "en": "Third-party compliance body MiCA Crypto Alliance published a MiCA white paper for PRL (notified to Malta's MFSA) to support EU exchange admission."
+      },
+      "source": "MiCA Crypto Alliance",
+      "url": "https://www.micacryptoalliance.com/news/mica-crypto-alliance-releases-the-prl-mica-white-paper"
+    },
+    {
+      "id": "official:together-ai-2026-11",
+      "category": "official",
+      "date": "2026-11-29",
+      "ts": 1795945106,
+      "title": {
+        "zh": "Together AI 推理合作案例上线官网",
+        "en": "Together AI Inference Case Study Published"
+      },
+      "summary": {
+        "zh": "Pearl Research 官网发布企业合作案例，展示将实用工作量证明（PoUW）嵌入开源大模型推理的实际落地表现。",
+        "en": "Pearl Research published an enterprise case study detailing Proof-of-Useful-Work integration with Together AI inference."
+      },
+      "source": "pearlresearch.ai",
+      "url": "https://pearlresearch.ai/enterprise/case-studies/together-ai"
+    },
+    {
+      "id": "fp8:pr528-merged-2026-11",
+      "category": "fp8",
+      "date": "2026-11-26",
+      "ts": 1795651200,
+      "title": {
+        "zh": "FP8（V4 证书）共识代码合并主分支，主网块高待定",
+        "en": "FP8 (V4 Certificate) Consensus Merged to Master, Mainnet TBA"
+      },
+      "summary": {
+        "zh": "官方仓库合并 PR #528（标注未排期主网激活）并跟进 FP8 矿池模式 PR #541；主网线协议暂保持 v2，等待正式激活高度公告。",
+        "en": "PR #528 merged FP8 V4 consensus rules to master (marked not scheduled on mainnet), followed by FP8 pool mode PR #541; mainnet activation height remains unset."
+      },
+      "source": "GitHub · pearl-research-labs/pearl",
+      "url": "https://github.com/pearl-research-labs/pearl/pull/528"
+    },
+    {
+      "id": "gh:v1.5.8",
+      "category": "release",
+      "date": "2026-11-23",
+      "ts": 1795435377,
+      "title": {
+        "zh": "Pearl 节点发布 Release v1.5.8",
+        "en": "Pearl Node Release v1.5.8"
+      },
+      "summary": {
+        "zh": "官方核心仓库发布 v1.5.8 版本更新。",
+        "en": "Official pearl-research-labs/pearl repository published Release v1.5.8."
+      },
+      "source": "GitHub · pearl-research-labs/pearl",
+      "url": "https://github.com/pearl-research-labs/pearl/releases/tag/v1.5.8"
+    },
+    {
+      "id": "official:bug-bounty-2026-11",
+      "category": "official",
+      "date": "2026-11-23",
+      "ts": 1795423994,
+      "title": {
+        "zh": "官方完善主网安全漏洞赏金计划（Critical 50,000+ PRL 起）",
+        "en": "Pearl Formalizes Mainnet Bug Bounty Tiers (50,000+ PRL Critical)"
+      },
+      "summary": {
+        "zh": "官方仓库 PR #523 明确主网安全赏金分级：Low 1,000 PRL、Medium 2,000 PRL、High 10,000 PRL、Critical 50,000+ PRL，覆盖 pearld 节点、ZK 验证器、XMSS 签名与 Oyster 钱包。",
+        "en": "PR #523 formalized Pearl's mainnet bug bounty policy in SECURITY.md (Low 1,000 / Medium 2,000 / High 10,000 / Critical 50,000+ PRL) covering pearld, ZK PoW circuits, XMSS, and Oyster wallet."
+      },
+      "source": "GitHub · SECURITY.md",
+      "url": "https://github.com/pearl-research-labs/pearl/blob/master/SECURITY.md"
+    },
+    {
+      "id": "partner:ecosystem-providers-2026-11",
+      "category": "official",
+      "date": "2026-11-20",
+      "ts": 1795132800,
+      "title": {
+        "zh": "OpenRouter、1Claw、GenLayer、Antseed 等生态伙伴陆续接入",
+        "en": "OpenRouter, 1Claw, GenLayer & Antseed Ecosystem Integrations"
+      },
+      "summary": {
+        "zh": "Pearl Research 上线 OpenRouter 推理节点；1Claw 上线 Pearl 模型，GenLayer 宣布与 Pearl 合作，Antseed 将 Pearl Research Labs 列为推理服务商。",
+        "en": "Pearl Research launched as an OpenRouter inference provider alongside partner announcements from 1Claw, GenLayer, and Antseed."
+      },
+      "source": "Ecosystem Announcements",
+      "url": "https://pearlresearch.ai/network"
+    },
+    {
+      "id": "fp8:testnet-live-2026-11",
+      "category": "fp8",
+      "date": "2026-11-18",
+      "ts": 1794960000,
+      "title": {
+        "zh": "FP8 正式在 testnet / testnet2 激活，目标 4–8 周上主网",
+        "en": "FP8 Activates on Testnet & Testnet2; Team Targets 4–8 Weeks for Mainnet"
+      },
+      "summary": {
+        "zh": "FP8 硬分叉先后在 testnet（11-17，块高 67,415）与 testnet2（11-18，块高 150,283）激活；团队在 Discord 表示预计 4–8 周内推进主网激活。",
+        "en": "The FP8 fork activated on testnet (Nov 17, block 67,415) and testnet2 (Nov 18, block 150,283), with the team forecasting a 4–8 week target for mainnet activation."
+      },
+      "source": "Pearl Discord · GitHub",
+      "url": "https://github.com/pearl-research-labs/pearl/releases/tag/v1.6.2"
+    },
+    {
+      "id": "market:coinbase-kraken-2026-11",
+      "category": "market",
+      "date": "2026-11-13",
+      "ts": 1794528000,
+      "title": {
+        "zh": "Coinbase（部分地区）与 Kraken 上线 PEARL 现货交易",
+        "en": "PEARL Spot Trading Opens on Coinbase & Kraken"
+      },
+      "summary": {
+        "zh": "PEARL 在 Coinbase（部分合规地区）与 Kraken 正式开放现货交易；交易所代码为 PEARL，链上原生单位为 PRL。",
+        "en": "Spot trading for PEARL launched on Coinbase (select jurisdictions) and Kraken; exchanges list the ticker PEARL while the native on-chain unit is PRL."
+      },
+      "source": "Exchange Listings",
+      "url": "https://pearlresearch.ai/network"
+    },
+    {
+      "id": "official:lockup-2026-11-09",
+      "category": "official",
+      "date": "2026-11-09",
+      "ts": 1794182400,
+      "milestoneId": "lockup-2026-11",
+      "title": {
+        "zh": "团队持仓披露与 6 个月锁仓承诺",
+        "en": "Team Holdings Disclosure & 6-Month Lockup Pledge"
+      },
+      "summary": {
+        "zh": "披露团队与股东合计持仓约 9,800 万 PEARL（占总量约 4.6%），Pearl Research 及其团队承诺锁仓至少 50% 至 2027-05-09；同时声明外部独立持币机构与个人（Other Holders）不受该锁仓约束。",
+        "en": "Disclosed ~98M PEARL (~4.6% of max supply) held by Team & Shareholders; Pearl Research and its team pledged to lock at least 50% for 6 months from Nov 9, 2026, while noting independent external holders are not bound by the lockup."
+      },
+      "source": "pearlresearch.ai/network#faq-holdings",
+      "url": "https://pearlresearch.ai/network#faq-holdings"
+    },
+    {
+      "id": "market:funding-2026-11",
+      "category": "market",
+      "date": "2026-11-06",
+      "ts": 1793923200,
+      "title": {
+        "zh": "Pearl Research Labs 披露 $1.3 亿融资（含 GPU 算力基金）",
+        "en": "Pearl Research Labs Discloses $130M Financing"
+      },
+      "summary": {
+        "zh": "由 Lightspeed、Ribbit Capital、Square Peg 等机构参投，包含 5,500 万美元股权融资与 7,500 万美元 GPU 基础设施基金。",
+        "en": "Backed by Lightspeed, Ribbit Capital, and Square Peg across a $55M equity round and a $75M GPU infrastructure fund."
+      },
+      "source": "Industry Reports",
+      "url": "https://pearlresearch.ai/network"
+    },
+    {
+      "id": "partner:custody-2026-10",
+      "category": "market",
+      "date": "2026-10-30",
+      "ts": 1793318400,
+      "title": {
+        "zh": "BitGo 与 Anchorage Digital 接入原生 PEARL 机构托管",
+        "en": "BitGo & Anchorage Digital Add Qualified PEARL Custody"
+      },
+      "summary": {
+        "zh": "BitGo Bank & Trust（10 月 20 日）与 Anchorage Digital（10 月 30 日）先后宣布支持原生 PEARL 机构级冷托管；此前 10 月 19 日 Coinbase 已将 PEARL 加入上币路线图。",
+        "en": "BitGo Bank & Trust (Oct 20) and Anchorage Digital (Oct 30) added qualified native PEARL custody following Coinbase's Oct 19 listing roadmap notice."
+      },
+      "source": "BitGo · Anchorage Digital",
+      "url": "https://pearlresearch.ai/network"
+    },
+    {
+      "id": "fp8:pip3-published-2026-09",
+      "category": "fp8",
+      "date": "2026-09-14",
+      "ts": 1789344000,
+      "title": {
+        "zh": "FP8 协议与 Blackwell 方案公开征求评审（PIP-3）",
+        "en": "FP8 Protocol & Blackwell Design Published for Review (PIP-3)"
+      },
+      "summary": {
+        "zh": "Pearl 公开 FP8 矩阵乘法研究与 PR #311（面向 Hopper / Blackwell 架构），随后社区亦提交 RTX 40 与 AMD RDNA4 消费级显卡适配草案。",
+        "en": "Pearl published its FP8 research and PR #311 targeting NVIDIA Hopper & Blackwell GPUs; community contributors later drafted RTX 40 and AMD RDNA4 proposals."
+      },
+      "source": "GitHub · pearl-research-labs/pearl",
+      "url": "https://github.com/pearl-research-labs/pearl/pull/311"
+    },
+    {
+      "id": "partner:nvidia-inception-2026-07",
+      "category": "official",
+      "date": "2026-07-15",
+      "ts": 1784073600,
+      "title": {
+        "zh": "Pearl Research Labs 加入 NVIDIA Inception 计划",
+        "en": "Pearl Research Labs Joins NVIDIA Inception Program"
+      },
+      "summary": {
+        "zh": "Pearl Research Labs 正式入选面向 AI 初创企业的 NVIDIA Inception 生态计划。",
+        "en": "Pearl Research Labs announced membership in the NVIDIA Inception program for AI infrastructure startups."
+      },
+      "source": "pearlresearch.ai",
+      "url": "https://pearlresearch.ai/network"
+    },
+    {
+      "id": "partner:together-ai-launch-2026-05",
+      "category": "official",
+      "date": "2026-05-15",
+      "ts": 1778803200,
+      "title": {
+        "zh": "Together AI 宣布与 Pearl 达成战略合作",
+        "en": "Together AI Partners with Pearl Research Labs"
+      },
+      "summary": {
+        "zh": "AI 推理云 Together AI 宣布集成 Pearl 实用工作量证明（PoUW）协议，推出 Gemma-4-31B-it-Pearl 折扣推理端点，以同次前向计算挖出的 PRL 补贴算力成本（宣称降价超 25%）。",
+        "en": "Together AI partnered with Pearl Research Labs to launch Gemma-4-31B-it-Pearl, an inference endpoint priced 25%+ below standard rates by subsidizing GPU compute with PoUW PRL mining."
+      },
+      "source": "Together AI",
+      "url": "https://www.together.ai/blog/together-ai-partners-with-pearl-research-labs"
+    },
+    {
+      "id": "official:mainnet-genesis-2026-04",
+      "category": "official",
+      "date": "2026-04-27",
+      "ts": 1777280400,
+      "title": {
+        "zh": "Pearl 主网创世上线（无预挖、总上限 21 亿 PRL）",
+        "en": "Pearl Mainnet Genesis Launch (No Pre-Mine, 2.1B Cap)"
+      },
+      "summary": {
+        "zh": "Pearl 主网正式创世启动，采用基于矩阵乘法的 PoUW 共识与平滑多项式释放曲线；官方声明无预挖与传统 VC 悬崖解锁，100% 通过公开挖矿产出。",
+        "en": "Pearl mainnet launched with Proof-of-Useful-Work matrix-multiplication consensus and a smooth polynomial emission curve; no pre-mine or traditional VC cliff unlocks."
+      },
+      "source": "pearlresearch.ai",
+      "url": "https://pearlresearch.ai/network"
+    }
+  ]
+}

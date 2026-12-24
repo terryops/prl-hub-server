@@ -78,7 +78,7 @@ import { fetchQuotes, combine, parseSafeTrade, ST_MAX_AGE } from "./price.js";
 import { evaluate, sanitizeRule, upsertRule, pctChange, WINDOWS, sanitizeWindow, windowOpen, localHM } from "./rules.js";
 import { send, apnsConfigured } from "./apns.js";
 import { payloadFor, deferredPayloadFor, offlinePayloadFor, onlinePayloadFor, stillPayloadFor, LANGS } from "./i18n.js";
-import { fetchMiner, POOLS, DELISTED } from "./pools.js";
+import { fetchMiner, pollRequests, POOLS, DELISTED } from "./pools.js";
 import { fold, due as outages, tell, unpack, pack, sanitizeWatch, upsertWatch, POLL_EVERY, RECHECK } from "./watch.js";
 import { jwsPayload, notificationFields, PRO } from "./sales.js";
 import { verifyAppleJWS } from "./jws.js";
@@ -103,6 +103,7 @@ import { realFees, refreshRealFees } from "./realfees.js";
 import { refreshHeroFees } from "./heropps.js";
 import { refreshPearlhashIOFees } from "./pearlhashpps.js";
 import { refreshMinerReleases, minerReleases } from "./miners.js";
+import { refreshPearlNews, pearlNews, ingestPearlNews } from "./news.js";
 import { refreshGpuHashrate, gpuHashrate } from "./gpuhash.js";
 import { longPriceHistory, parseSafeTradeCandles } from "./pricehistory.js";
 import { authRoutes, authenticate, enabled as accountsEnabled, authCleanup } from "./auth.js";
@@ -122,7 +123,7 @@ const MAX_RULES = 20;
 const MAX_WATCHES = 20;
 const POLL_SLACK = 20;              // a miner is due this much before its turn is up (cron jitter)
 const POLL_PER_TICK = 200;          // miners polled per tick, all pools together…
-const POLL_PER_POOL = { default: 60 };   // …and per pool
+const POLL_PER_POOL = { default: 60 };   // …and requests per pool (Lucky Pool takes two a miner)
 const POLL_PARALLEL = 6;            // Workers hold at most 6 connections open at once
 const POLL_WALL_MS = 35_000;        // no new poll is started this far into a tick
 const POOL_FAILS = 3;               // failed polls after which a pool is left alone until the next tick
@@ -153,6 +154,7 @@ const LIVE_TOKEN_RE = /^[0-9a-f]{64,512}$/;   // ActivityKit push tokens run lon
 const MAX_DEVICE_BODY = 16384;
 const MAX_LIVE_BODY = 8192;
 const MAX_INGEST_BODY = 32768;
+const MAX_NEWS_INGEST_BODY = 131072;
 const MAX_ASN_BODY = 65536;
 // A raw transaction as hex, inside { "hex": … }.
 const MAX_SEND_BODY = 2 * SEND_MAX_BYTES + 4096;
@@ -641,7 +643,7 @@ async function pollWatches(env, health = []) {
     .filter((b) => POOLS.includes(b.pool) && !DELISTED.has(b.pool) && !resting.has(b.pool))
     .map((b) => db
       .prepare("SELECT pool, addr, workers, tried_at FROM miners WHERE pool = ? AND (tried_at IS NULL OR tried_at <= ?) ORDER BY tried_at LIMIT ?")
-      .bind(b.pool, dueBefore, POLL_PER_POOL[b.pool] || POLL_PER_POOL.default)
+      .bind(b.pool, dueBefore, Math.floor((POLL_PER_POOL[b.pool] || POLL_PER_POOL.default) / pollRequests(b.pool)))
       .all()));
   const queue = perPool.flatMap((r) => r.results)
     .sort((a, b) => (a.tried_at ?? 0) - (b.tried_at ?? 0))
@@ -1217,10 +1219,11 @@ async function route(req, env, ctx) {
     const [body, bad] = await readJSON(req, MAX_SEND_BODY);
     return bad || sendTx(env, body, ip);
   }
-  if ((["/v1/price/history", "/v1/pools", "/v1/pool-fees", "/v1/fx", "/v1/markets", "/v1/network/history", "/v1/miners", "/v1/gpu-hashrate"].includes(path) && req.method === "GET") || (["/v1/pool/stats", "/v1/address", "/v1/address/income", "/v1/tx"].includes(path) && req.method === "POST")) {
+  if ((["/v1/price/history", "/v1/pools", "/v1/pool-fees", "/v1/fx", "/v1/markets", "/v1/network/history", "/v1/miners", "/v1/news", "/v1/gpu-hashrate"].includes(path) && req.method === "GET") || (["/v1/pool/stats", "/v1/address", "/v1/address/income", "/v1/tx"].includes(path) && req.method === "POST")) {
     if (env.RL_READ && !(await env.RL_READ.limit({ key: ip })).success) return json({ ok: false, error: "rate limited" }, 429);
     if (path === "/v1/fx") return fx(env, ctx);
     if (path === "/v1/miners") return minerReleases(env);
+    if (path === "/v1/news") return pearlNews(env, ctx);
     if (path === "/v1/gpu-hashrate") return gpuHashrate(env);
     if (path === "/v1/markets") return markets(env, ctx);
     if (path === "/v1/price/history") return url.searchParams.has("span") ? longPriceHistory(env, url.searchParams.get("span"), ctx) : priceHistory(env, ctx);
@@ -1292,6 +1295,13 @@ async function route(req, env, ctx) {
   if (parts[1] === "price" && parts.length === 2 && req.method === "GET") return getPrice(env, req, ctx);
   if (parts[1] === "ingest" && parts[2] === "safetrade" && parts.length === 3 && req.method === "POST") {
     return ingestSafeTrade(req, env);
+  }
+  if (parts[1] === "ingest" && parts[2] === "news" && parts.length === 3 && req.method === "POST") {
+    const ok = (env.NEWS_INGEST_TOKEN && await bearerOK(req, env.NEWS_INGEST_TOKEN))
+      || await bearerOK(req, env.INGEST_TOKEN);
+    if (!ok) return json({ error: "unauthorized" }, 401);
+    const [body, bad] = await readJSON(req, MAX_NEWS_INGEST_BODY);
+    return bad || ingestPearlNews(env, body);
   }
   if (parts[1] === "asn" && parts.length === 3 && req.method === "POST") return appStoreNotification(req, env, parts[2]);
 
@@ -1405,6 +1415,7 @@ export default {
       try { await refreshHeroFees(env); ran("herofees"); } catch (e) { ran("herofees", e); console.error("real-fee refresh unavailable"); }
       try { await refreshPearlhashIOFees(env); ran("pearlhashiofees"); } catch (e) { ran("pearlhashiofees", e); console.error("real-fee refresh unavailable"); }
       try { await refreshMinerReleases(env); ran("miners"); } catch (e) { ran("miners", e); console.error("miner release refresh unavailable"); }
+      try { await refreshPearlNews(env); ran("news"); } catch (e) { ran("news", e); console.error("pearl news refresh unavailable"); }
       try { await refreshGpuHashrate(env); ran("gpu"); } catch (e) { ran("gpu", e); console.error("gpu hashrate refresh unavailable"); }
       // Public PPLNS windows grow continuously even when no client opens the pool page.
       if (Math.floor(now() / 60) % 5 === 0) {
