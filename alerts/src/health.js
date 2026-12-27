@@ -85,7 +85,8 @@ export function observe(s, ok, t, err = "", checked = t) {
 
 const CRON_NAMES = {
   price: "取价", watches: "掉线提醒", payments: "网页订单收款", network: "全网采样", income: "到账扫描",
-  realfees: "真实费用", herofees: "HeroMiners PPS 费率", pearlhashiofees: "Pearlhash.io PPS 费率", miners: "挖矿软件版本", gpu: "显卡算力",
+  realfees: "真实费用", herofees: "HeroMiners PPS 费率", pearlhashiofees: "Pearlhash.io PPS 费率", luckyfees: "Lucky Pool PPS 费率",
+  miners: "挖矿软件版本", gpu: "显卡算力",
   overview: "矿池总览", prune: "清理", play: "Google Play 对账",
 };
 const FEED_NAMES = {

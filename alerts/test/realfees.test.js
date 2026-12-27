@@ -515,6 +515,14 @@ test("Peryn: the 2026-11-22 page — Founding Miners at 0.5%, the 2% list fee as
   assert.equal(parsedCanvas.tier, "standard");
   assert.equal(parsedCanvas.days.length, 6);
   assert.equal(parsedCanvas.days[1].hashrate, 5 * PH);
+  // 2026-12-24: the badge's text moved into a span of its own; "PPS+, PPLNS" is an address with workers on both.
+  const wrapped = (badge, fee) => perynPage2({ badge, tip: `PPS+ · ${fee} · 1% fee`, ...days })
+    .replaceAll(`${badge}<span class="ml-1"`, `<span class="truncate">${badge}</span><span class="ml-1"`);
+  assert.ok(wrapped("PPS+ 2%", "2% fee · PPLNS").includes('<span class="truncate">PPS+ 2%</span>'));
+  assert.equal(perynAddress(wrapped("PPS+ 2%", "2% fee · PPLNS"), perynAt).tier, "standard");
+  assert.equal(perynAddress(wrapped("PPS+ 0.5%", "0.5% fee (Founding Miner) · PPLNS"), perynAt).tier, "founding");
+  assert.equal(perynAddress(wrapped("PPS+, PPLNS", "2% fee · PPLNS"), perynAt), null);
+  assert.equal(perynAddress(wrapped("PPLNS 1%", "2% fee · PPLNS"), perynAt), null);
 });
 
 test("Peryn: each tier's figure is its median address, without first days or days Peryn predicted differently", () => {

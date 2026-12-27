@@ -102,6 +102,7 @@ import { networkHistory, sampleNetwork } from "./network.js";
 import { realFees, refreshRealFees } from "./realfees.js";
 import { refreshHeroFees } from "./heropps.js";
 import { refreshPearlhashIOFees } from "./pearlhashpps.js";
+import { refreshLuckyFees } from "./luckypps.js";
 import { refreshMinerReleases, minerReleases } from "./miners.js";
 import { refreshPearlNews, pearlNews, ingestPearlNews } from "./news.js";
 import { refreshGpuHashrate, gpuHashrate } from "./gpuhash.js";
@@ -1414,6 +1415,7 @@ export default {
       try { await refreshRealFees(env); ran("realfees"); } catch (e) { ran("realfees", e); console.error("real-fee refresh unavailable"); }
       try { await refreshHeroFees(env); ran("herofees"); } catch (e) { ran("herofees", e); console.error("real-fee refresh unavailable"); }
       try { await refreshPearlhashIOFees(env); ran("pearlhashiofees"); } catch (e) { ran("pearlhashiofees", e); console.error("real-fee refresh unavailable"); }
+      try { await refreshLuckyFees(env); ran("luckyfees"); } catch (e) { ran("luckyfees", e); console.error("real-fee refresh unavailable"); }
       try { await refreshMinerReleases(env); ran("miners"); } catch (e) { ran("miners", e); console.error("miner release refresh unavailable"); }
       try { await refreshPearlNews(env); ran("news"); } catch (e) { ran("news", e); console.error("pearl news refresh unavailable"); }
       try { await refreshGpuHashrate(env); ran("gpu"); } catch (e) { ran("gpu", e); console.error("gpu hashrate refresh unavailable"); }

@@ -28,18 +28,16 @@ const perynKey = (tier) => key(`${PERYN}:${tier}`);
 // measured and stored as before, and only the owner's view (index.js, X-Delisted-View) gets it in /v1/pool-fees or as
 // `realFeeTier` / `realFeeTiers` in /v1/pools; every other reader sees only the standard figure, with no tiers.
 const ownerOnly = (o) => o.pool === PERYN && o.tier === "founding";
-// HeroMiners' PPS+ (heropps.js) and Pearlhash.io's PPS (pearlhashpps.js): sampled over 2..5 complete UTC days.
-const HERO_PPS = "HeroMiners", HERO_MIN_DAYS = 2;
-const PEARLHASH_IO_PPS = "Pearlhash.io", PEARLHASH_IO_MIN_DAYS = 2;
-const KEYS = [...Object.keys(POOLS).map(key), ...PERYN_TIERS.map(perynKey), key(HERO_PPS), key(PEARLHASH_IO_PPS)];
+// Sampled over 2..5 complete UTC days by jobs of their own: heropps.js, pearlhashpps.js, luckypps.js.
+const SAMPLED = { HeroMiners: "PPS+", "Pearlhash.io": "PPS", "Lucky Pool": "PPS" }, SAMPLED_MIN_DAYS = 2;
+const KEYS = [...Object.keys(POOLS).map(key), ...PERYN_TIERS.map(perynKey), ...Object.keys(SAMPLED).map(key)];
 
 export function validMeasurement(o, t = now()) {
-  const hero = o?.pool === HERO_PPS && o.scheme === "PPS+" && o.tier == null;
-  const phio = o?.pool === PEARLHASH_IO_PPS && o.scheme === "PPS" && o.tier == null;
+  const sampled = Object.hasOwn(SAMPLED, o?.pool) && SAMPLED[o.pool] === o.scheme && o.tier == null;
   const f2pool = o?.pool === "F2Pool" && o.scheme === "PPS" && o.tier == null;
   const fixedPool = POOLS[o?.pool] === o?.scheme && o.tier == null;
-  const daysOK = hero || phio
-    ? Number.isSafeInteger(o.sampleCount) && o.sampleCount >= (hero ? HERO_MIN_DAYS : PEARLHASH_IO_MIN_DAYS) && o.sampleCount <= DAYS
+  const daysOK = sampled
+    ? Number.isSafeInteger(o.sampleCount) && o.sampleCount >= SAMPLED_MIN_DAYS && o.sampleCount <= DAYS
     : f2pool
       ? Number.isSafeInteger(o.sampleCount) && o.sampleCount >= DAYS && o.sampleCount <= F2POOL_MAX_DAYS
       : o?.sampleCount === DAYS;
@@ -48,7 +46,7 @@ export function validMeasurement(o, t = now()) {
   const peryn = o?.pool === PERYN && o.scheme === "PPS+" && PERYN_TIERS.includes(o.tier) &&
     Number.isFinite(o.medianPercent) && o.medianPercent >= -100 && o.medianPercent <= 100 &&
     (o.addresses >= PERYN_WIDE && o.activeDays >= 1 || o.addresses >= PERYN_MIN_ADDRESSES && o.activeDays >= PERYN_MIN_DAYS);
-  return !!o && (fixedPool || peryn || hero || phio) && activeOK &&
+  return !!o && (fixedPool || peryn || sampled) && activeOK &&
     o.theoryBasis === "hashrate_chain" &&
     Number.isFinite(o.netPRL) && o.netPRL >= 0 && Number.isFinite(o.expectedPRL) && o.expectedPRL > 0 &&
     // Sanity bound (mirrors validPPLNSMeasurement's ratio <= 2): prevents schema-shift garbage (e.g. effort * 1e18) from publishing.
@@ -563,9 +561,10 @@ export function perynAddress(html, t = now()) {
   const fees = new Set([...html.matchAll(PERYN_FEE)].map((m) => `${m[1]}${m[2] ? " founding" : ""}`));
   const [rate, founding] = fees.size === 1 ? [...fees][0].split(" ") : [];
   const feeRate = Number(rate);
-  const mode = html.match(/data-payout-mode="[^"]*">(?:<span aria-hidden="true"[^>]*><\/span>)?([^<]*)</);
+  // The badge's first text, however its spans nest (from 2026-12-24 it sits in a <span class="truncate"> of its own).
+  const mode = html.match(/data-payout-mode="[^"]*">(?:<[^>]*>)*([^<]*)</);
   const badge = mode?.[1].match(/^PPS\+ ([0-9.]+)%/);
-  if (!rate || !Number.isFinite(feeRate) || feeRate < 0 || feeRate > 100 || !mode || !/^PPS\+/.test(mode[1]) ||
+  if (!rate || !Number.isFinite(feeRate) || feeRate < 0 || feeRate > 100 || !mode || !/^PPS\+(?!.*PPLNS)/.test(mode[1]) ||
       badge && badge[1] !== rate || />PPLNS</.test(html) || />VIP Miner</i.test(html))
     return null;
   if (founding && rate !== PERYN_FOUNDING_FEE) return null;

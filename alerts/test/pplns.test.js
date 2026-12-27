@@ -457,9 +457,9 @@ test("PPLNS: cron records public observations every five minutes without a visit
   // answers); Pearl Fortune's fee rate, Peryn's launch state, skypool's terms and blocks and PearlHash (delisted, read
   // for the delisted view), read once; then the block lists of HeroMiners, Lucky Pool, Jetski and Pearlhash.io and
   // Peryn's live stats (its PPLNS work), whose table reads failed. Nothing from the explorer.
-  // And HeroMiners' stats + Pearlhash.io's pool once more: their hourly PPS checks (heropps.js, pearlhashpps.js);
-  // failed, they are asked again five minutes on.
-  assert.equal(net.overviewRequests.length, 33);
+  // And HeroMiners' stats, Pearlhash.io's pool and Lucky Pool's stats once more: their hourly PPS checks (heropps.js,
+  // pearlhashpps.js, luckypps.js); failed, they are asked again five minutes on.
+  assert.equal(net.overviewRequests.length, 34);
   assert.ok(!net.overviewRequests.some((r) => /lordofpearls|miningpoolstats|prlscan/.test(r.url)));
   // Written by the time the cron run returns, though the overview hands the bookkeeping to waitUntil.
   const first = env.DB.one(`SELECT v FROM kv WHERE k = 'public:pplns:${alpha}'`);
@@ -468,9 +468,9 @@ test("PPLNS: cron records public observations every five minutes without a visit
   const count = () => JSON.parse(env.DB.one("SELECT v FROM kv WHERE k = 'public:pool-blocks:v1'").v).counts[alpha];
   assert.equal(count(), 1072);
   setNow(T0 + 60); await tick(env);
-  assert.equal(net.overviewRequests.length, 33);
+  assert.equal(net.overviewRequests.length, 34);
   setNow(T0 + 300); await tick(env);
-  assert.equal(net.overviewRequests.length, 66);
+  assert.equal(net.overviewRequests.length, 68);
   // Height 730, AlphaPool's, reached six deep in those five minutes: its lifetime count and the segment's block.
   assert.equal(count(), 1073);
   const next = JSON.parse(env.DB.one(`SELECT v FROM kv WHERE k = 'public:pplns:${alpha}'`).v);
