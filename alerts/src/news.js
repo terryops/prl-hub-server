@@ -62,11 +62,15 @@ export const ZH_NEWS_URL =
   ) +
   "&hl=zh-CN&gl=CN&ceid=CN:zh-Hans";
 
+const charOf = (code, raw) => (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : raw);
+
 const unescapeXml = (s) =>
   String(s)
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&#x([0-9a-f]{1,6});/gi, (raw, hex) => charOf(parseInt(hex, 16), raw))
+    .replace(/&#(\d{1,7});/g, (raw, dec) => charOf(Number(dec), raw))
     .replace(/&quot;/g, "\"")
-    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&apos;/g, "'")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&nbsp;/g, " ")
@@ -135,6 +139,8 @@ export function parsePearlReleases(xml, limit = MAX_RELEASES) {
 }
 
 /// Parse official blog & case study URLs from pearlresearch.ai/sitemap.xml.
+/// Its lastmod is the time of the last site build, the same on every URL: it says a page
+/// may have changed, not when the article was published.
 export function parseSiteSitemap(xml) {
   const out = [];
   for (const m of String(xml).matchAll(/<url>([\s\S]*?)<\/url>/g)) {
@@ -449,7 +455,7 @@ export async function refreshPearlNews(env, t = now(), { force = false } = {}) {
       const mergedOfficial = [];
       for (const entry of sitemapEntries) {
         const cached = byUrl.get(entry.url);
-        if (cached && cached.date === entry.date) {
+        if (cached && (cached.lastmod ?? cached.ts) === entry.ts) {
           mergedOfficial.push(cached);
           continue;
         }
@@ -461,8 +467,11 @@ export async function refreshPearlNews(env, t = now(), { force = false } = {}) {
             mergedOfficial.push({
               id: `site:${slugId(entry.url)}`,
               category: "official",
-              date: entry.date,
-              ts: entry.ts,
+              // An article keeps the date it was first seen with; a later site build
+              // must not bring it back to the top as new.
+              date: cached?.date ?? entry.date,
+              ts: cached?.ts ?? entry.ts,
+              lastmod: entry.ts,
               title: { en: meta.title },
               summary: { en: meta.summary },
               source: "pearlresearch.ai",

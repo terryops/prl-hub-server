@@ -116,6 +116,47 @@ test("parseSiteSitemap and parseHtmlMeta discover official Pearl Research blog &
   );
   assert.equal(meta.title, "Proof of Useful Work");
   assert.equal(meta.summary, "How matrix multiplications secure a blockchain.");
+
+  // Numeric entities, as the site's framework writes an apostrophe.
+  const gemm = parseHtmlMeta(
+    '<title>Grouped GEMM</title><meta name="description" content="MoE&#x27;s core kernel &#8212; it&#39;s faster &amp; smaller &#x110000;"/>',
+    "https://pearlresearch.ai/research/blog/grouped-gemm"
+  );
+  assert.equal(gemm.summary, "MoE's core kernel \u2014 it's faster & smaller &#x110000;");
+});
+
+test("a pearlresearch.ai rebuild refreshes an article's text but not its date", async () => {
+  const env = makeEnv();
+  const url = "https://pearlresearch.ai/research/blog/new-article";
+  let lastmod = "2026-11-29T09:38:26Z", title = "First title", pageReads = 0;
+  globalThis.fetch = async (u) => {
+    if (String(u) === "https://pearlresearch.ai/sitemap.xml") return new Response(sitemapXml([[url, lastmod]]), { status: 200 });
+    if (String(u) === url) { pageReads++; return new Response(`<title>${title}</title>`, { status: 200 }); }
+    return new Response("not found", { status: 404 });
+  };
+  const item = async () => (await call(env, "GET", "/v1/news")).body.items.find((i) => i.url === url);
+
+  await refreshPearlNews(env, RUN, { force: true });
+  assert.equal((await item()).date, "2026-11-29");
+
+  lastmod = "2026-12-29T13:47:38Z";
+  title = "Edited title";
+  await refreshPearlNews(env, RUN + 7200, { force: true });
+  const after = await item();
+  assert.equal(after.title.en, "Edited title");
+  assert.equal(after.date, "2026-11-29");
+  assert.equal(after.ts, Date.parse("2026-11-29T09:38:26Z") / 1000);
+
+  // The same build again: the page is not read a second time.
+  await refreshPearlNews(env, RUN + 14400, { force: true });
+  assert.equal(pageReads, 2);
+});
+
+test("the curated feed has Chinese and English on every item", async () => {
+  const { default: base } = await import("../src/news-data.json", { with: { type: "json" } });
+  for (const i of [...base.items, ...base.milestones]) {
+    assert.ok(i.title.zh && i.title.en && i.summary.zh && i.summary.en, i.id);
+  }
 });
 
 test("buildNewsPayload merges curated, live releases, official pages, and media while deduplicating URLs", () => {

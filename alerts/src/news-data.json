@@ -159,6 +159,38 @@
       "url": "https://pearlresearch.ai/enterprise/case-studies/together-ai"
     },
     {
+      "id": "official:pouw-intro-2026-11",
+      "category": "official",
+      "date": "2026-11-29",
+      "ts": 1795945106,
+      "title": {
+        "zh": "官方博客：从零讲解实用工作量证明（PoUW）",
+        "en": "Proof of Useful Work"
+      },
+      "summary": {
+        "zh": "Proof-of-Useful-Work 技术入门：矩阵乘法如何在完成 AI 客户本就付费的计算的同时，为区块链提供安全保障。",
+        "en": "A technical introduction to Proof-of-Useful-Work. How matrix multiplications can secure a blockchain while doing the work AI customers already pay for."
+      },
+      "source": "pearlresearch.ai",
+      "url": "https://pearlresearch.ai/research/blog/proof-of-useful-work"
+    },
+    {
+      "id": "official:grouped-gemm-2026-11",
+      "category": "official",
+      "date": "2026-11-29",
+      "ts": 1795945106,
+      "title": {
+        "zh": "官方博客：在 Blackwell 上优化 MoE 的 Grouped GEMM",
+        "en": "Optimizing Grouped GEMM for MoE on Blackwell"
+      },
+      "summary": {
+        "zh": "Pearl 团队优化了 MoE 的核心算子 Grouped GEMM（分组矩阵乘法），性能最高提升 15%。",
+        "en": "How we squeezed up to 15% more performance out of MoE's core kernel, the grouped GEMM."
+      },
+      "source": "pearlresearch.ai",
+      "url": "https://pearlresearch.ai/research/blog/grouped-gemm"
+    },
+    {
       "id": "fp8:pr528-merged-2026-11",
       "category": "fp8",
       "date": "2026-11-26",
